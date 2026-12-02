@@ -18,7 +18,7 @@ Fetch the last 28 days of workflow runs and their jobs (every attempt; a job's t
 - Selection: from the PR runs, how often each selected suite (unit, database, end-to-end) ran in full, as a subset, or not at all.
 - The nightly hunt (`<hunt workflow>`): flake count over the week, which suites it repeats against the suites the required checks run, and the end-to-end weight it reports against the spec's `E2E journeys:` line.
 - Where a Vercel team and projects are listed (<vercel team and projects, or "none">): build CPU minutes and cost by project for each of the two weeks (`vercel billing usage --scope <team> --since 14d --breakdown weekly --group-by project`), and the share of deployments that were previews. If the Vercel CLI is not signed in, say so and skip this part.
-- If the Bosun plugin is available to this task, run its conformance check (`scripts/ci-conformance.py --repo-dir .`) and include the result; otherwise say it was not run.
+- If the Bosun plugin is available to this task, run its conformance check (`<plugin root>/scripts/ci-conformance.py --repo-dir .`, the plugin's copy, not the project's) and include the result; otherwise say it was not run.
 
 ## 2. Compare with the budget
 

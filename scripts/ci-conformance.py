@@ -444,6 +444,29 @@ def check(repo_dir, repo, branch, spec, offline):
     else:
         add(INFO, "ci-budget", "no spec found; budget not checked")
 
+    # End-to-end weight (core rules, "Test layers"): Playwright-style specs should cover only the spec's journeys.
+    files = tracked_files(repo_dir)
+    dirs = ["e2e", "playwright", "cypress"]
+    for cfg in [f for f in files if re.fullmatch(r"(.*/)?playwright\.config\.[cm]?[jt]s", f) and (repo_dir / f).is_file()]:
+        m = re.search(r"testDir:\s*['\"]\.?/?([^'\"]+?)/?['\"]", (repo_dir / cfg).read_text(encoding="utf-8", errors="replace"))
+        if m:
+            dirs.append(re.escape(m.group(1)))
+    in_dir = re.compile(r"(^|/)(" + "|".join(dirs) + r")/(.*/)?(test_[^/]*\.py|[^/]*\.(spec|test|cy)\.[cm]?[jt]sx?)$")
+    # Any `*.e2e.*` script (Detox and others name specs that way), but not a tool's config file.
+    named = re.compile(r"\.e2e\.([^/]*\.)?[cm]?[jt]sx?$")
+    config = re.compile(r"(^|/)([^/]*\.config\.[^/]*|(jest|vitest|detox|babel|tsconfig)\.e2e\.[^/]*)$")
+    e2e = [f for f in files if in_dir.search(f) or (named.search(f) and not config.search(f))]
+    if e2e:
+        journeys = None
+        if spec and spec.exists():
+            m = re.search(r"^\s*E2E journeys:(.*)$", spec.read_text(encoding="utf-8"), re.M)
+            journeys = m.group(1).strip() if m and m.group(1).strip() else None
+        if journeys is None:
+            add(WARN, "e2e-journeys", f"{len(e2e)} end-to-end spec file(s) and no approved `E2E journeys:` line in the spec "
+                "(a `(proposed)` or empty line does not count; core rules, \"Test layers\")")
+        else:
+            add(INFO, "e2e-journeys", f"{len(e2e)} end-to-end spec file(s); journeys: {journeys[:120]}")
+
     return findings, setup
 
 

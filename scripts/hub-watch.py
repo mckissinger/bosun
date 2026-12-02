@@ -12,9 +12,9 @@ time any of these happens after it starts:
     branches; each is confirmed by a second look before it is reported;
   - a watched lane's transcript goes quiet for --stale-minutes.
 
-A draft PR is never stuck. Once a draft is marked ready, its session arms auto-merge
-only when the ready run finishes green, so for --ready-grace minutes
-after that it is not reported as stopped merging (red and conflict still are).
+A draft PR is never stuck. Once a draft is marked ready, its session arms auto-merge only when the
+ready run finishes green, so for --ready-grace minutes after that it is not
+reported as stopped merging (red and conflict still are).
 
 With nothing to report it exits after --max-minutes with a heartbeat line, so
 the hub looks again. --status prints the current state and exits at once.
@@ -208,7 +208,7 @@ def main():
                     return 1
                 continue
             if base[n]["draft"] and new["state"] == "OPEN" and not new["draft"] and not new["auto"] and not new["queued"]:
-                # Marked ready and waiting for its ready run's checks: keep the draft as the base until the
+                # Marked ready and waiting for its ready run to finish green: keep the draft as the base until the
                 # session arms auto-merge or the grace runs out, reporting only red or conflict meanwhile.
                 since = ready_since.setdefault(n, time.time())
                 if (time.time() - since) / 60 < a.ready_grace:

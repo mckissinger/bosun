@@ -210,7 +210,7 @@ Every project with CI and a merge queue runs the same set once the user opts in 
 | Cadence | Routine | Where it runs |
 |---|---|---|
 | Nightly | Flake hunt, with end-to-end weight in its report | A scheduled workflow (runner minutes, no Claude usage) |
-| Daily, after the hunt | Flake-fix loop (`templates/flake-fix-loop.md`) | Cloud scheduled task |
+| Daily, after the hunt | Flake-fix loop (`templates/flake-fix-loop.md`; it uses `/bosun-brief` and `/bosun-verify` when the task loads the Bosun plugin, and a fresh read-only subagent otherwise) | Cloud scheduled task |
 | Hourly, and on a `queue-ejected` label | PR watcher (`templates/pr-watcher.md`) | Cloud scheduled task with a GitHub `pull_request` `labeled` trigger |
 | Weekly | Checks triage with journey review (`templates/weekly-checks-triage.md`) | Cloud scheduled task |
 | Weekly | CI report with cost (`templates/weekly-ci-report.md`) | Cloud scheduled task |

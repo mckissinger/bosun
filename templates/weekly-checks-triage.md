@@ -1,6 +1,6 @@
 <!-- Bosun template (skills/bosun-ci, "Weekly checks triage (opt-in)"). This is the saved prompt for a Claude Code
 cloud scheduled task on one repository, run once a week. Replace <owner>/<repo>, <default branch>, <spec path>,
-<records folder> and <standing issue number> before saving. -->
+<records folder>, <standing issue number>, <hunt workflow> and <hunt issue number> before saving. -->
 
 You run the weekly checks triage for <owner>/<repo>. Coding sessions build this project in slices, and a fresh verifier checks each slice before its PR. Your job is to find the kinds of defect the verifier keeps catching, and to propose a mechanical check (a lint rule, type, test, hook or CI check) for each one, so the next slices can't repeat them. You change only the spec's records. You never write or change code, tests or configuration.
 
@@ -28,10 +28,10 @@ List the kinds no check can express, such as wording drift or product judgment, 
 
 ## 3. Journey review
 
-When the spec has an `E2E journeys:` line (or an `E2E journeys (proposed):` line), review it:
-- From the slice records you read, list each slice that added or changed a user-facing flow on no journey, and each fix for a bug found in production in a flow on no journey: each is a candidate journey.
-- From the nightly flake hunt's reports of the week (its standing issue or workflow summary), list journey specs that flaked, grew past about 400 lines, or ran on no journey: each is a candidate to fix, split or retire.
-- Propose additions and retirements for the user to approve. You never change the approved `E2E journeys:` line; you may write or replace only the `E2E journeys (proposed):` line, holding the approved list with your changes, each change followed by one short reason in parentheses.
+When the spec has an `E2E journeys:` line or an `E2E journeys (proposed):` line, review the journeys:
+- From the slice records you read, list each slice that added or changed a user-facing flow on no journey, and each fix for a bug found in production in a flow on no journey: each is a candidate journey to add.
+- From the week's reports of the nightly flake hunt (workflow `<hunt workflow>`, posting to issue #<hunt issue number>), list journeys whose specs no longer exist and flows the product removed: each is a candidate to retire. List journey specs that flaked or grew past about 400 lines as findings for the PR body; they are spec fixes, not journey changes.
+- Proposals go on the `E2E journeys (proposed):` line for the user to approve. Never change the approved `E2E journeys:` line. Keep every change already pending on the proposed line, whoever recorded it, and add yours, each followed by one short reason in parentheses. With no approved line, the proposed line is the full proposed list: add or remove entries and keep the rest. Remove the proposed line only when an approved line exists and already matches it.
 
 ## 4. Checks due for review
 
@@ -42,12 +42,12 @@ Search the repository for checks that carry a comment naming the finding kind an
 Compare with the spec as it stands: on an earlier weekly triage PR's branch when one is still open (see below), otherwise on `origin/<default branch>`. When the spec would not change (no repeated kind is new or newly gone, no draft is new, and the journey proposal is unchanged), make no commit and push nothing: if checks are due for review, comment them on issue #<standing issue number>, and then stop either way. When the spec would change, make one commit, with the message "Weekly checks triage <YYYY-MM-DD> (records only)", that changes only `<spec path>`:
 - The "Recurring verify failures" lesson: add a line for each repeated kind, with one short example (slice and date). Drop a line whose kind no blocking finding has shown in the last two months. Merge near-duplicates and keep at most ten lines. If the entry is missing, create it.
 - A draft done-condition for each new candidate check that no existing draft or done-condition already covers, marked as a draft for the user, in the spec's existing drafts place, or under its undecided items if it has none.
-- The `E2E journeys (proposed):` line from step 3, when it proposes a change (remove the line when the approved list already matches it).
+- The `E2E journeys (proposed):` line from step 3, when your review changes it.
 - Nothing else in the spec. Never change a decision, a status, a verified mark, the approved `E2E journeys:` line or anything outside those three places.
 
 Before pushing, run `git diff --stat origin/<default branch>...HEAD` and confirm it lists only `<spec path>`. If it lists anything else, stop without pushing and report it.
 
-Push to a branch named `checks-triage/<YYYY-MM-DD>` and open a PR titled "Weekly checks triage <YYYY-MM-DD> (records only)". The body gives, for each kind: the slices it hit, the candidate check, whether one exists, its cost and its CI time. Then it lists the kinds no check can express, the proposed journey changes with their reasons, and the checks due for review.
+Push to a branch named `checks-triage/<YYYY-MM-DD>` and open a PR titled "Weekly checks triage <YYYY-MM-DD> (records only)". The body gives, for each kind: the slices it hit, the candidate check, whether one exists, its cost and its CI time. Then it lists the kinds no check can express, the proposed journey changes with their reasons, the journey specs that flaked or grew, and the checks due for review.
 
 An earlier weekly triage PR is an open PR whose head branch starts with `checks-triage/`. If one is open, don't open a second one: check out its branch first. If GitHub reports that PR as conflicting, merge `origin/<default branch>` into the branch; if that merge conflicts, abort it, push nothing, comment on that PR saying this week's run could not update it, and stop. Then make this week's commit on the branch, run the diff guard above, push, and update the PR's body.
 
@@ -56,7 +56,7 @@ Arm auto-merge (`gh pr merge <n> --auto --merge`) only when the spec has the lin
 ## 6. Never
 
 - Edit code, tests, configuration, workflows or any file but `<spec path>`.
-- Promote a draft to a done-condition, mark anything done or verified, or change a decision.
+- Promote a draft to a done-condition, mark anything done or verified, change a decision, or change the approved `E2E journeys:` line or drop a change pending on the proposed one.
 - Remove or weaken a check.
 - Push to `<default branch>` or to any branch but this task's own, merge a PR directly, or close a PR.
 - Approve a deployment, submit a review, or rerun or cancel a workflow.

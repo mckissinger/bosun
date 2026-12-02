@@ -12,6 +12,10 @@ time any of these happens after it starts:
     branches; each is confirmed by a second look before it is reported;
   - a watched lane's transcript goes quiet for --stale-minutes.
 
+A draft PR is never stuck. Once a draft is marked ready, its session waits for
+the ready run's checks before arming auto-merge, so for --ready-grace minutes
+after that it is not reported as stopped merging (red and conflict still are).
+
 With nothing to report it exits after --max-minutes with a heartbeat line, so
 the hub looks again. --status prints the current state and exits at once.
 With --hub, a new hub watcher for the same repo stops the previous hub
@@ -145,6 +149,7 @@ def main():
     ap.add_argument("--stale-minutes", type=float, default=45)
     ap.add_argument("--interval", type=float, default=90, help="seconds between looks")
     ap.add_argument("--max-minutes", type=float, default=120)
+    ap.add_argument("--ready-grace", type=float, default=10, help="minutes after a draft is marked ready before auto-merge off counts as stopped")
     ap.add_argument("--status", action="store_true", help="print the current state and exit")
     ap.add_argument("--hub", action="store_true", help="this is the hub's watcher: stop the previous hub watcher for this repo")
     a = ap.parse_args()
@@ -186,7 +191,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: (print("replaced by a newer watcher; nothing to do"), sys.exit(0)))
     sys.stdout.flush()
 
-    start, failures = time.time(), {n: 0 for n in a.pr}
+    start, failures, ready_since = time.time(), {n: 0 for n in a.pr}, {}
     while True:
         time.sleep(a.interval)
         events = []
@@ -202,6 +207,13 @@ def main():
                     print("error: gh failed three times in a row for PR #%d: %s" % (n, e))
                     return 1
                 continue
+            if base[n]["draft"] and new["state"] == "OPEN" and not new["draft"] and not new["auto"] and not new["queued"]:
+                # Marked ready and waiting for its ready run's checks: keep the draft as the base until the
+                # session arms auto-merge or the grace runs out, reporting only red or conflict meanwhile.
+                since = ready_since.setdefault(n, time.time())
+                if (time.time() - since) / 60 < a.ready_grace:
+                    events += [e for e in changes(n, base[n], new) if "stopped merging" not in e]
+                    continue
             found = changes(n, base[n], new)
             if found and stalled(new):
                 time.sleep(15)  # a merging PR leaves the queue a moment before it merges

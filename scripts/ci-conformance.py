@@ -363,9 +363,12 @@ def check(repo_dir, repo, branch, spec, offline):
         pr = triggers(wf).get("pull_request")
         types = pr.get("types") if isinstance(pr, dict) else None
         types = set([types] if isinstance(types, str) else (types or []))
-        if "ready_for_review" not in types or not draft_cond.search(text):
-            add(WARN, "drafts", f"{fname}: runs on draft PRs; skip drafts (`github.event.pull_request.draft`) "
-                "and add `ready_for_review` to the pull_request types (heuristic)")
+        if draft_cond.search(text) and "ready_for_review" not in types:
+            add(FAIL, "drafts", f"{fname}: skips draft PRs but has no `ready_for_review` in its pull_request types, "
+                "so marking a PR ready runs nothing and its checks stand as skipped, which reports as passing")
+        elif not draft_cond.search(text):
+            add(WARN, "drafts", f"{fname}: runs on draft PRs; skip drafts (`github.event.pull_request.draft`) and add "
+                "`ready_for_review` to the pull_request types, unless it must see every push, such as a security review (heuristic)")
 
     # Push runs the queue already proved.
     if setup["queue"]:

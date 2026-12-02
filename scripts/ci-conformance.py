@@ -444,6 +444,20 @@ def check(repo_dir, repo, branch, spec, offline):
     else:
         add(INFO, "ci-budget", "no spec found; budget not checked")
 
+    # End-to-end weight (core rules, "Test layers"): Playwright-style specs should cover only the spec's journeys.
+    e2e = [f for f in tracked_files(repo_dir)
+           if re.search(r"(^|/)(e2e|playwright)/.*\.spec\.[cm]?[jt]sx?$", f) or re.search(r"\.e2e\.[cm]?[jt]sx?$", f)]
+    if e2e:
+        journeys = None
+        if spec and spec.exists():
+            m = re.search(r"^\s*E2E journeys:(.*)$", spec.read_text(encoding="utf-8"), re.M)
+            journeys = m.group(1).strip() if m else None
+        if journeys is None:
+            add(WARN, "e2e-journeys", f"{len(e2e)} end-to-end spec file(s) and no `E2E journeys:` line in the spec "
+                "(core rules, \"Test layers\")")
+        else:
+            add(INFO, "e2e-journeys", f"{len(e2e)} end-to-end spec file(s); journeys: {journeys[:120]}")
+
     return findings, setup
 
 

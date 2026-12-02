@@ -12,8 +12,8 @@ time any of these happens after it starts:
     branches; each is confirmed by a second look before it is reported;
   - a watched lane's transcript goes quiet for --stale-minutes.
 
-A draft PR is never stuck. Once a draft is marked ready, its session waits for
-the ready run's checks before arming auto-merge, so for --ready-grace minutes
+A draft PR is never stuck. Once a draft is marked ready, its session arms auto-merge
+only when the ready run finishes green, so for --ready-grace minutes
 after that it is not reported as stopped merging (red and conflict still are).
 
 With nothing to report it exits after --max-minutes with a heartbeat line, so
@@ -149,7 +149,7 @@ def main():
     ap.add_argument("--stale-minutes", type=float, default=45)
     ap.add_argument("--interval", type=float, default=90, help="seconds between looks")
     ap.add_argument("--max-minutes", type=float, default=120)
-    ap.add_argument("--ready-grace", type=float, default=10, help="minutes after a draft is marked ready before auto-merge off counts as stopped")
+    ap.add_argument("--ready-grace", type=float, default=45, help="minutes after a draft is marked ready before auto-merge off counts as stopped")
     ap.add_argument("--status", action="store_true", help="print the current state and exit")
     ap.add_argument("--hub", action="store_true", help="this is the hub's watcher: stop the previous hub watcher for this repo")
     a = ap.parse_args()

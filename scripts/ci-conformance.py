@@ -355,6 +355,21 @@ def check(repo_dir, repo, branch, spec, offline):
         if not (isinstance(c, dict) and c.get("cancel-in-progress")):
             add(WARN, "concurrency", f"{fname}: no workflow-level concurrency with cancel-in-progress for superseded PR runs")
 
+    # Draft PRs: agents keep a PR in draft while it can still change, so PR workflows skip drafts
+    # and run once on ready_for_review (types must list it, since the default three leave it out).
+    draft_cond = re.compile(r"pull_request\.draft")
+    for fname in pr_wfs:
+        wf, text = workflows[fname]
+        pr = triggers(wf).get("pull_request")
+        types = pr.get("types") if isinstance(pr, dict) else None
+        types = set([types] if isinstance(types, str) else (types or []))
+        if draft_cond.search(text) and "ready_for_review" not in types:
+            add(FAIL, "drafts", f"{fname}: skips draft PRs but has no `ready_for_review` in its pull_request types, "
+                "so marking a PR ready runs nothing and its checks stand as skipped, which reports as passing")
+        elif not draft_cond.search(text):
+            add(WARN, "drafts", f"{fname}: runs on draft PRs; skip drafts (`github.event.pull_request.draft`) and add "
+                "`ready_for_review` to the pull_request types, unless it must see every push, such as a security review (heuristic)")
+
     # Push runs the queue already proved.
     if setup["queue"]:
         for fname, (wf, text) in workflows.items():

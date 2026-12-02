@@ -34,7 +34,7 @@ import sys
 import time
 
 QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
-state isInMergeQueue mergeable mergeStateStatus autoMergeRequest{enabledAt}
+state isDraft isInMergeQueue mergeable mergeStateStatus autoMergeRequest{enabledAt}
 commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}"""
 
 
@@ -51,6 +51,7 @@ def pr_state(repo, number):
     rollup = (nodes[0]["commit"]["statusCheckRollup"] or {}).get("state") if nodes else None
     return {
         "state": pr["state"],                      # OPEN, MERGED, CLOSED
+        "draft": bool(pr["isDraft"]),
         "queued": bool(pr["isInMergeQueue"]),
         "auto": pr["autoMergeRequest"] is not None,
         "conflict": pr["mergeable"] == "CONFLICTING",
@@ -61,7 +62,8 @@ def pr_state(repo, number):
 
 
 def stalled(s):
-    if s["state"] != "OPEN" or s["red"] or s["conflict"]:
+    # A draft is still being finished by its session, so it is not stuck.
+    if s["state"] != "OPEN" or s["draft"] or s["red"] or s["conflict"]:
         return False
     if not s["queued"] and not s["auto"]:
         return True
@@ -81,7 +83,7 @@ def quiet_minutes(worktree):
 
 
 def describe(n, s):
-    flags = [s["state"].lower(), "checks " + s["checks"].lower()]
+    flags = [s["state"].lower() + (" draft" if s["draft"] else ""), "checks " + s["checks"].lower()]
     flags.append("queued" if s["queued"] else "not queued")
     flags.append("auto-merge on" if s["auto"] else "auto-merge off")
     if s["conflict"]:

@@ -18,6 +18,7 @@ Preserve, under these headings:
 5. **Anything said this session that is not yet in the spec** — asks, decisions, constraints, preferences, in the user's words. Move these into the spec if you can; list them here if you cannot.
 6. **Next actions** — in the order to do them.
 7. **Hard-to-reconstruct details** — names, numbers, paths, commands, exact wording, links, kept exactly.
+8. **Session** — this session's id and transcript path when you know them (Bosun's usage check gives both), so the next session can review the transcript or resume it on another account.
 
 Be complete on these even at the cost of length; keep everything else concise. Condense your own reasoning to what it concluded or produced.
 

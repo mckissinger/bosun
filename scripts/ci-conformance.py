@@ -2,7 +2,8 @@
 """Check a repository's GitHub Actions setup against bosun-ci's standard.
 
 Stack-agnostic: it reads workflow structure, test-runner retry settings and the
-default branch's merge setup, not test commands. Detections of change-based
+default branch's merge setup, not test commands. A workflow that applies
+migrations must have the migration-order and migration-lint checks. Detections of change-based
 selection, the push-run skip and the flake hunt are heuristics; confirm a WARN
 before acting on it.
 
@@ -466,6 +467,44 @@ def check(repo_dir, repo, branch, spec, offline):
                 "(a `(proposed)` or empty line does not count; core rules, \"Test layers\")")
         else:
             add(INFO, "e2e-journeys", f"{len(e2e)} end-to-end spec file(s); journeys: {journeys[:120]}")
+
+    # Migrations deploy (skill, "Migrations deploy"): a workflow that applies migrations needs the
+    # migration-order and migration-lint checks on PRs and in the queue, required on the default branch.
+    deploy = re.compile(r"supabase\s+db\s+push|supabase\s+migration\s+up|prisma\s+migrate\s+deploy|alembic\s+upgrade"
+                        r"|flyway\s+migrate|knex\s+migrate:latest|drizzle-kit\s+migrate|rails\s+db:migrate", re.I)
+    deployers = sorted(n for n, (_, text) in workflows.items()
+                       if any(deploy.search(line) and "--dry-run" not in line for line in text.splitlines()))
+    if deployers:
+        def find_check(label, extra=None):
+            hits = []  # (file, job display name, every name the job reports under)
+            for fname, (wf, _) in workflows.items():
+                for jid, job in (wf.get("jobs") or {}).items():
+                    names = job_names(jid, job)
+                    if any(re.search(label, n, re.I) for n in names) or (extra and extra(job)):
+                        hits.append((fname, max(names, key=len), names))
+            return hits
+
+        squawk = lambda job: isinstance(job, dict) and re.search(r"squawk", json.dumps(job), re.I)  # noqa: E731
+        where = ", ".join(deployers)
+        for title, label, extra in (("Migration order", r"migration[\s_-]order", None),
+                                    ("Migration lint", r"migration[\s_-]lint", squawk)):
+            hits = find_check(label, extra)
+            if not hits:
+                add(FAIL, "migrations", f"{where} applies migrations but no workflow job is the '{title}' check "
+                    "(skill, \"Migrations deploy\"; heuristic: matched by job name" + (" or Squawk)" if extra else ")"))
+                continue
+            trigs = [triggers(workflows[f][0]) for f, _, _ in hits]
+            shown = ", ".join(sorted({f"{f}:{n}" for f, n, _ in hits}))
+            if not any("pull_request" in t for t in trigs):
+                add(FAIL, "migrations", f"'{title}' ({shown}) has no pull_request trigger")
+            elif setup["queue"] is not False and not any("merge_group" in t for t in trigs):
+                add(FAIL, "migrations", f"'{title}' ({shown}) has no merge_group trigger, so the queue never checks "
+                    "the combined order")
+            if setup["required"] is not None:
+                names = set().union(*(n for _, _, n in hits))
+                req = {re.sub(r"\s*\(.*\)$", "", c).strip() for c in setup["required"]} | set(setup["required"])
+                if not req & names:
+                    add(WARN, "migrations", f"'{title}' ({shown}) is not a required check on {default}")
 
     return findings, setup
 

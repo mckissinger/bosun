@@ -477,15 +477,16 @@ def check(repo_dir, repo, branch, spec, offline):
     # Migrations deploy (skill, "Migrations deploy"): a workflow that applies migrations needs the
     # migration-order and migration-lint checks on PRs and in the queue, required on the default branch.
     deploy = re.compile(r"\b(supabase\s+db\s+push|supabase\s+migration\s+up|prisma\s+migrate\s+deploy|alembic\s+upgrade"
-                        r"|flyway\s+migrate|knex\s+migrate:latest|drizzle-kit\s+migrate|rails\s+db:migrate)\b", re.I)
+                        r"|flyway\s+migrate|knex\s+migrate:latest|drizzle-kit\s+migrate|rails\s+db:migrate(?![:\w]))\b", re.I)
 
     def commands(job):
-        # Each shell command in a job's `run:` steps: continuations joined, comments dropped, split on && ; ||.
+        # Each shell command in a job's steps (`run:`, an action's `uses:` and its string inputs):
+        # continuations joined, comments dropped, split on && ; ||.
         for step in (job.get("steps") or []) if isinstance(job, dict) else []:
-            run = step.get("run") if isinstance(step, dict) else None
-            if not isinstance(run, str):
+            if not isinstance(step, dict):
                 continue
-            for line in re.sub(r"\\\n\s*", " ", run).splitlines():
+            texts = [step.get("run"), step.get("uses")] + list((step.get("with") or {}).values())
+            for line in (ln for t in texts if isinstance(t, str) for ln in re.sub(r"\\\n\s*", " ", t).splitlines()):
                 line = re.sub(r"(^|\s)#.*", "", line)
                 yield from (c.strip() for c in re.split(r"&&|\|\||;", line) if c.strip())
 
@@ -501,17 +502,18 @@ def check(repo_dir, repo, branch, spec, offline):
     if deployers:
         def reported(jid, job):
             # The names a check reports under: its `name:` when set (with any matrix suffix dropped), else its id.
-            return job_names(jid, job) - ({jid} if isinstance(job, dict) and isinstance(job.get("name"), str) else set())
+            names = job_names(jid, job) - ({jid} if isinstance(job, dict) and isinstance(job.get("name"), str) else set())
+            return names or {jid}
 
         def trigger_sets(fname):
-            # A reusable workflow runs on its callers' triggers, and its checks report as `caller job / name`.
+            # A reusable workflow also runs on its callers' triggers, and there its checks report as `caller job / name`.
             wf = workflows[fname][0]
             if "workflow_call" not in triggers(wf):
                 return [triggers(wf)], [""]
             callers = [(triggers(cwf), reported(cj, job)) for cname, (cwf, _) in workflows.items()
                        for cj, job in (cwf.get("jobs") or {}).items()
                        if isinstance(job, dict) and str(job.get("uses", "")).endswith(f"/workflows/{fname}")]
-            return [t for t, _ in callers], [f"{n} / " for _, ns in callers for n in ns]
+            return [triggers(wf)] + [t for t, _ in callers], [""] + [f"{n} / " for _, ns in callers for n in ns]
 
         def runs_squawk(job):
             return any(re.search(r"\bsquawk", c, re.I) for c in commands(job))

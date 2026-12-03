@@ -1,6 +1,6 @@
 # Migration green PRs and permission-prompt approval (2026-12-03)
 
-Status: in progress
+Status: verified 2026-12-03 (PASS WITH FOLLOW-UPS, PASS WITH FOLLOW-UPS)
 Mode: opus (Opus 5.5 leads and implements).
 
 ## Decisions
@@ -12,8 +12,8 @@ The spec's decision "Green PRs and the permission-prompt button" (2026-12-03).
 Outcome: a migration reaches production by hand before merging only when the user runs it from a green, verified, up-to-date PR, with splitting the change as the usual answer; and chat approval uses Claude Code's permission prompt as the button, under an `ask` rule only the user sets, never working around a deny.
 
 Done-conditions:
-G1. `skills/bosun-ci/SKILL.md` "App and migration order" says: where the app needs the migration, split the change (the migration merges first and goes through the workflow); a hand push before merging is an exception the user runs, sandbox first, only with the PR's required checks green on its latest commit, the slice verified and the branch up to date; a project's hand-push script refuses otherwise; a verified PR with red or pending checks never goes by hand.
-G2. "Approving from chat" says:
+G1. `verified 2026-12-03 bosun-verifier (claude-opus-5-5, high then high delta), PASS WITH FOLLOW-UPS twice; HEAD 5be775a plus drift fixes` `skills/bosun-ci/SKILL.md` "App and migration order" says: where the app needs the migration, split the change (the migration merges first and goes through the workflow); a hand push before merging is an exception the user runs, sandbox first, only with the PR's required checks green on its latest commit, the slice verified and the branch up to date; a project's hand-push script refuses otherwise; a verified PR with red or pending checks never goes by hand.
+G2. `verified 2026-12-03 bosun-verifier (claude-opus-5-5, high then high delta), PASS WITH FOLLOW-UPS twice; HEAD 5be775a plus drift fixes` "Approving from chat" says:
 - the button is Claude Code's permission prompt under an `ask` rule in the user's settings, which only the user changes;
 - the lead reads the settings files and runs the command only when an `ask` rule covers it, no `allow` rule does, and the mode prompts; when it is denied or would run unprompted, it doesn't run it, doesn't look for another way, and points to GitHub Mobile;
 - the waiting run is a batched user-only item (once per attempt);
@@ -23,8 +23,9 @@ G2. "Approving from chat" says:
 - only the user's Allow counts, one Allow per run; Deny sends nothing and the command isn't re-run for that attempt;
 - a rejection is sent only on the user's own words;
 - the stale-run, commit-bound and records clauses stay.
-G3. The Approval mode's sentence and core "Watching open PRs" match G2 (no question card, no "rests on the rule" left for chat approval).
-G4. README matches; version 0.45.0 in both manifests and README; the spec decision quotes Michael.
+G3. `verified 2026-12-03 bosun-verifier (claude-opus-5-5, high then high delta), PASS WITH FOLLOW-UPS twice; HEAD 5be775a plus drift fixes` The Approval mode's sentence and core "Watching open PRs" match G2 (no question card, no "rests on the rule" left for chat approval).
+G5. `human-check` With the `ask` rule set, the compound approval command raises Claude Code's permission prompt, and Allow approves the run.
+G4. `verified 2026-12-03 bosun-verifier (claude-opus-5-5, high then high delta), PASS WITH FOLLOW-UPS twice; HEAD 5be775a plus drift fixes` README matches; version 0.45.0 in both manifests and README; the spec decision quotes Michael.
 
 Size: about 15 lines of rule text; no code.
 Out of scope: changing anyone's settings (Michael changes his own three lines); rv-rez's push script (its hub's slice).
@@ -45,7 +46,15 @@ Branch: migration-green-prompt
   - 7, README missing clauses: added.
   - 8, "only the user runs it": a session never runs it, even when asked or under a prompt.
   - The nit (technical block only once `ask` is set) is fixed too.
+- Run 2 (high delta, 5be775a): PASS WITH FOLLOW-UPS. 1 and 4–8 and the nit resolved; 2 and 3 partly. New: 9, the report could come after the prompt; 10, the scope of "every check"; 11, the order check's renumber text lacked the exception. All drift or low, fixed by the lead with no further run:
+  - report first, then the approval as the last tool call; a hub with lanes running leaves approval to GitHub Mobile unless the user asks;
+  - every check across all workflows and apps; path-gated skips never cover the order and lint checks;
+  - a `hand-pushed` label and record;
+  - the exception in the order check's text.
+  - Not checked live: that the compound command hits the `ask` rule's prompt. This is part of A5-style human checking on first use (G5 below).
 
 ## Follow-ups
 
 ## Log
+
+Log: 2026-12-03, migration-green-prompt, opus (implemented by lead), first verify PASS WITH FOLLOW-UPS (kinds: a draft's skipped checks read as green; a host behavior the rule assumed it could see; a blocking prompt mid-work), second PASS WITH FOLLOW-UPS (an order that put the prompt before its explanation; an unscoped "every check"; a renumber rule missing the new exception); bosun-verifier on claude-opus-5-5, high then high; G1–G4 verified, G5 human-check; route-or-screen done-conditions: 0 of 0.

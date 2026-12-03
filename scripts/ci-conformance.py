@@ -11,7 +11,9 @@ stack, or a test database in a PR or queue workflow) must have the "Migration
 order" and "Migration lint" checks, found by job name (or Squawk for lint):
 each a FAIL when missing, when its workflow lacks `pull_request`, or, unless the
 repository has no queue, when it lacks `merge_group`; a WARN when it is not a
-required check. A check in a reusable workflow is judged on its callers.
+required check. A check in a reusable workflow is judged on its callers. A
+migrations deploy that posts no `production-database` status is a WARN, and so
+is a Playwright install that runs apt (`--with-deps` or `install-deps`).
 
 Exit status: 1 when any FAIL is found, 0 otherwise, 2 on a usage error.
 """
@@ -549,6 +551,24 @@ def check(repo_dir, repo, branch, spec, offline):
                 req = {re.sub(r"\s*\(.*\)$", "", c).strip() for c in setup["required"]} | set(setup["required"])
                 if not req & names:
                     add(WARN, "migrations", f"'{title}' ({shown}) is not a required check on {default}")
+        # App and migration order: production's app deploy waits on the `production-database` status.
+        def posts_status(fname):
+            return any("production-database" in c for j in (workflows[fname][0].get("jobs") or {}).values() for c in commands(j))
+
+        # A reusable deploy workflow may leave the status to its caller.
+        callers = {n for n, (wf, _) in workflows.items() for j in (wf.get("jobs") or {}).values()
+                   if isinstance(j, dict) and any(str(j.get("uses", "")).endswith(f"/workflows/{d}") for d in deployers)}
+        gated = [n for n in set(deployers) | callers if posts_status(n)]
+        if not gated:
+            add(WARN, "migrations", f"{where} posts no `production-database` commit status, so production's app deploy "
+                "cannot wait for its migrations (skill, \"App and migration order\"); also confirm the platform requires it")
+
+    # Playwright's OS packages through apt (skill, "Playwright's OS packages"): a stalled mirror times out shards.
+    apt = sorted({n for n, (wf, _) in workflows.items() for j in (wf.get("jobs") or {}).values()
+                  for c in commands(j) if re.search(r"playwright(@\S+)?\s+install(-deps|\s.*--with-deps)", c)})
+    if apt:
+        add(WARN, "apt", f"{', '.join(apt)}: Playwright installs OS packages through apt on the runner; use the "
+            "Playwright image instead (skill, \"Playwright's OS packages\")")
 
     return findings, setup
 

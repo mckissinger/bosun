@@ -552,14 +552,20 @@ def check(repo_dir, repo, branch, spec, offline):
                 if not req & names:
                     add(WARN, "migrations", f"'{title}' ({shown}) is not a required check on {default}")
         # App and migration order: production's app deploy waits on the `production-database` status.
-        gated = [n for n in deployers if "production-database" in workflows[n][1]]
+        def posts_status(fname):
+            return any("production-database" in c for j in (workflows[fname][0].get("jobs") or {}).values() for c in commands(j))
+
+        # A reusable deploy workflow may leave the status to its caller.
+        callers = {n for n, (wf, _) in workflows.items() for j in (wf.get("jobs") or {}).values()
+                   if isinstance(j, dict) and any(str(j.get("uses", "")).endswith(f"/workflows/{d}") for d in deployers)}
+        gated = [n for n in set(deployers) | callers if posts_status(n)]
         if not gated:
             add(WARN, "migrations", f"{where} posts no `production-database` commit status, so production's app deploy "
                 "cannot wait for its migrations (skill, \"App and migration order\"); also confirm the platform requires it")
 
     # Playwright's OS packages through apt (skill, "Playwright's OS packages"): a stalled mirror times out shards.
     apt = sorted({n for n, (wf, _) in workflows.items() for j in (wf.get("jobs") or {}).values()
-                  for c in commands(j) if re.search(r"playwright\s+install(-deps|\s.*--with-deps)", c)})
+                  for c in commands(j) if re.search(r"playwright(@\S+)?\s+install(-deps|\s.*--with-deps)", c)})
     if apt:
         add(WARN, "apt", f"{', '.join(apt)}: Playwright installs OS packages through apt on the runner; use the "
             "Playwright image instead (skill, \"Playwright's OS packages\")")

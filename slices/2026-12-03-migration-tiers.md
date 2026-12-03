@@ -27,6 +27,8 @@ Branch: migration-tiers
 
 ## Verify
 
+- Run 1 (high, 936d3d9): PASS WITH FOLLOW-UPS. M1–M5 met. Findings: 1 bug, the additive and needs-approval lists overlap with no precedence (a `public` table without row level security, an approval-list table, inline constraints on `ADD COLUMN`); 2 bug, risky additive statements (a new overload of an existing function name, `CREATE TABLE … PARTITION OF/INHERITS/AS`, `INSERT … SELECT` copying data out); 3 drift, a push job's mismatch outcome unstated; 4 drift, the classifier guarded by rule only; 5 drift, setup statements (`SET lock_timeout` and similar) made any file need approval; three nits. All fixed in the next commit: approval wins on overlap; plain `CREATE TABLE` only; `ADD COLUMN` with no constraint, identity or generated expression; literal `INSERT … VALUES` only; a function name new to migrations and the catalog; reads from approval-list tables need approval; a mismatch ends red; a change to the classifier, its tests, the list or the workflow since production's last deployment sends the push to approval; named setup statements are neutral.
+
 ## Follow-ups
 
 ## Log

@@ -64,9 +64,24 @@ launch session at the right effort
 | Weekly CI report | `templates/weekly-ci-report.md` | Saved prompt for a weekly cloud scheduled task: medians, runner minutes and their cost, draft and selection health, end-to-end weight and Vercel build cost, against the spec's budget, posted to a standing issue |
 | Weekly checks triage | `templates/weekly-checks-triage.md` | Saved prompt for a weekly cloud scheduled task that groups a project's verify findings by kind and proposes a check for each repeated kind, in one records PR |
 | Queue ejection notice | `templates/queue-ejected.yml` | Workflow a queue repository copies: labels a PR the merge queue removed and comments with the reason and the failed jobs |
-| SessionStart hook | `scripts/session-start.sh` | Loads the rules if needed, points at the spec with its provider mode line (when present) and run policy, prints any checkpoint; on compaction, tells the model to re-read the spec |
+| SessionStart hook | `scripts/session-start.sh` | Loads the rules if needed, points at the spec with its provider mode line (when present) and run policy, prints any checkpoint and any usage-limit handoff; on compaction, tells the model to re-read the spec |
+| Usage-limit handoff | `scripts/usage-handoff.py` | Status line recorder, Stop hook (checkpoint before the limit) and StopFailure hook (record the session a limit stopped); see "Usage limits" |
 
 Checkpoints are written to `~/.claude/bosun/checkpoints/<project-slug>.md`.
+
+### Usage limits
+
+For people who move work to another Claude account when one runs out. Three parts:
+
+1. **Record a stop.** When a session stops on a rate limit (the `StopFailure` hook, matcher `rate_limit`), Bosun writes `~/.claude/bosun/handoffs/<project-slug>/<session-id>.json`: the session id, transcript path, branch and last commit. This needs nothing from the model.
+2. **Hand off before the limit.** Claude Code passes subscription usage (`rate_limits.five_hour` and `seven_day`, each `used_percentage` and `resets_at`) only to the status line command. Set Bosun's recorder as the status line in `~/.claude/settings.json`:
+
+   ```json
+   "statusLine": { "type": "command", "command": "python3 ~/.claude/bosun/bin/usage-handoff.py statusline" }
+   ```
+
+   The SessionStart hook keeps that copy current. To keep your own status line, set `BOSUN_STATUSLINE_NEXT` to its command in the `env` block of the same settings file; Bosun records the usage and passes the input on. At the end of each turn the Stop hook reads the record, and once the 5-hour use reaches `BOSUN_USAGE_5H` (default 85%) or the weekly use reaches `BOSUN_USAGE_7D` (default 90%), it keeps Claude going once per window to update the spec, write the checkpoint with this session's id and transcript, tell you, and stop. Usage arrives only on Pro, Max and Ultra plans and only after a session's first response. Where no status line runs, this part is silent and part 1 still works.
+3. **Pick up.** On the next account, either resume the session (`claude --resume <id>`; full context, with the prompt cache starting cold) or start a new session in the folder: the SessionStart hook prints the checkpoint and the handoff, with the transcript to review. Resuming needs the transcript in that account's config folder, so switch accounts by swapping the login rather than with a separate `CLAUDE_CONFIG_DIR` per account. A resumed session clears the handoff; a new session deletes it once the work is picked up; it stops being shown after 72 hours.
 
 ## The spec
 
@@ -219,7 +234,7 @@ There is no controlled performance benchmark establishing cost, speed, or qualit
 
 ## Safety and local data
 
-Bosun delegates through your installed tools and their permissions. The lead can edit project files. Review the rules and SessionStart hooks before enabling them.
+Bosun delegates through your installed tools and their permissions. The lead can edit project files. Review the rules and hooks before enabling them: SessionStart, plus Stop and StopFailure for usage limits, which write under `~/.claude/bosun/` (`usage`, `handoffs`, `bin`).
 
 Specs and checkpoints can contain project information. Review them before sharing or committing them. Do not include credentials or customer records in a public example or issue. Continuous runs can commit, push, open pull requests, and arm auto-merge on them under the documented run policy; start with one slice.
 

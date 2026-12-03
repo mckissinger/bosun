@@ -12,10 +12,10 @@ Michael, 2026-12-03, approving item 2 of the follow-up list: "yes to 2 and 3" (i
 Outcome: `scripts/ci-conformance.py`, which the `bosun-ci` audit and weekly report run, flags any repository whose workflows apply migrations without the "Migration order" and "Migration lint" checks the skill's "Migrations deploy" requires, so drift shows up in the monthly audit.
 
 Done-conditions:
-M1. `pending` A workflow that applies migrations (a `supabase db push` or `supabase migration up` line without `--dry-run`, or `prisma migrate deploy`, `alembic upgrade`, `flyway migrate`, `knex migrate:latest`, `drizzle-kit migrate`, `rails db:migrate`) with no job named like "Migration order" gives a FAIL, and the same for "Migration lint" (a job named like it, or one that runs Squawk). A dry-run-only workflow and a repository with no such workflow give no migrations finding.
-M2. `pending` A found check whose workflow lacks `pull_request` is a FAIL; one lacking `merge_group` is a FAIL unless the repository is known to have no queue.
-M3. `pending` With repository settings read, a found check that is not a required check on the default branch (by any name its job reports under) is a WARN.
-M4. `pending` The skill's "Conformance check" FAIL and WARN lists, the script's docstring and the README describe M1–M3; version 0.46.0 in both manifests and the README.
+M1. `pending` A workflow that applies migrations to a real database (`supabase db push` or `supabase migration up`, `prisma migrate deploy`, `alembic upgrade`, `flyway migrate`, `knex migrate:latest`, `drizzle-kit migrate`, `rails db:migrate`, read per shell command with continuations joined and comments, echoes, dry runs, local stacks and workflows on PRs or the queue left out) with no job named like "Migration order" gives a FAIL, and the same for "Migration lint" (a job named like it, or one that runs Squawk). A dry-run-only workflow and a repository with no such workflow give no migrations finding.
+M2. `pending` A found check whose workflow lacks `pull_request` is a FAIL; one lacking `merge_group` is a FAIL unless the repository is known to have no queue. A check in a reusable workflow is judged by its callers' triggers.
+M3. `pending` With repository settings read, a found check that is not a required check on the default branch (by the name its job reports under: `name:` when set, else its id, prefixed by the caller's job for a reusable workflow) is a WARN.
+M4. `pending` The skill's "Conformance check" FAIL and WARN lists, the script's docstring and the README describe M1–M3, and the confirm-before-acting sentences include the migration checks; version 0.46.0 in both manifests and the README.
 
 Size: about 40 lines of Python, 3 lines of text.
 Out of scope: adding the checks to any project (each project's own slice); reading the checks' contents (that they really compare versions or lint only changed files).
@@ -25,6 +25,15 @@ Checks: `bash -n scripts/*.sh`, JSON parse of both manifests, `python3 -m py_com
 Branch: audit-migration-checks
 
 ## Verify
+
+- Run 1 (high, aafd05a): FAIL on M4 only (the docstring covered M1 alone); M1–M3 met on the four real repos and fixtures, no regression in other findings. Follow-ups, all fixed in the next commit:
+  - the docstring now covers M1–M3;
+  - test-database setup counted as a deploy: workflows on PRs or the queue, `--local`, localhost and dry runs are left out;
+  - commands split across lines, several on one line, comments and echoes: read per shell command;
+  - checks in a reusable workflow: judged by callers' triggers, required as `caller / name`;
+  - loose matching: the deploy workflow's own jobs are not checks, Squawk counts only in a command, plurals match, and a job's id stops counting once it has a `name:`;
+  - README "where there is a queue" now matches the script; the confirm sentences cover the migration checks; the `noqa` lambda is gone.
+  - Left as a known miss, written in the skill: a check whose job name comes only from a matrix value.
 
 ## Follow-ups
 

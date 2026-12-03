@@ -35,6 +35,17 @@ Branch: migration-green-prompt
 
 ## Verify
 
+- Run 1 (high, ecb3d85): PASS WITH FOLLOW-UPS. G1–G4 met. Findings, fixed in the next commit:
+  - 1, a draft PR's skipped checks would pass as green: now a ready PR whose latest run after ready finished with every check passing.
+  - 2, a hand-pushed migration could be renumbered: now never renumbered, other migration PRs wait, and the lead asks the user (core "Migrations." too).
+  - 3, the prompt stalled work: now run only as the last step before reporting.
+  - 4, the attempt was checked before the Allow: now chained with `&&` into the prompted command.
+  - 5, the permission mode was unknowable: now the command doesn't run unless a prompt is confirmed.
+  - 6, two thresholds for green: now every check.
+  - 7, README missing clauses: added.
+  - 8, "only the user runs it": a session never runs it, even when asked or under a prompt.
+  - The nit (technical block only once `ask` is set) is fixed too.
+
 ## Follow-ups
 
 ## Log

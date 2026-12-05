@@ -31,6 +31,8 @@ jobs:
         run: for f in .claude-plugin/*.json hooks/hooks.json; do python3 -m json.tool "$f" > /dev/null || { echo "::error file=$f::invalid JSON"; exit 1; }; done
       - name: Python compiles
         run: python3 -c "import glob, py_compile; [py_compile.compile(f, cfile='/tmp/c.pyc', doraise=True) for f in glob.glob('scripts/*.py')]"
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests
       - name: Whitespace
         run: |
           if [ "${{ github.event_name }}" = pull_request ]; then

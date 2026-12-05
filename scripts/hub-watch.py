@@ -10,7 +10,9 @@ time any of these happens after it starts:
     auto-merge is off (a queue removal, or green but not merging), or it is
     green with auto-merge on but behind a base that requires up-to-date
     branches; each is confirmed by a second look before it is reported;
-  - a watched lane's transcript goes quiet for --stale-minutes.
+  - a watched lane's transcript goes quiet for --stale-minutes;
+  - with --hub, the box's usage phase (usage-watch.py's status file) reaches
+    wind-down or later, once per phase and switch cycle for each repo.
 
 A draft PR is never stuck. Once a draft is marked ready, its session arms auto-merge only when the
 ready run finishes green, so for --ready-grace minutes after that it is not
@@ -40,6 +42,52 @@ import time
 QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
 state isDraft isInMergeQueue mergeable mergeStateStatus autoMergeRequest{enabledAt}
 commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}"""
+
+
+USAGE_STATUS = os.path.expanduser("~/.claude/bosun/usage-status.json")
+USAGE_ACK = os.path.expanduser("~/.claude/bosun/usage-ack")
+USAGE_STALE = 15 * 60  # an older status means the usage watcher is not running
+
+
+def usage_event(status, ack, now):
+    """(event line or None, ack key). A phase of wind-down or later wakes a hub once per cycle and phase."""
+    if not isinstance(status, dict) or now - status.get("updated_at", 0) > USAGE_STALE:
+        return None, ack
+    phase = status.get("phase")
+    if phase not in ("wind-down", "checkpoint", "switching", "exhausted"):
+        return None, ack
+    key = "%s:%s" % (status.get("cycle"), "checkpoint" if phase == "switching" else phase)
+    if key == ack:
+        return None, ack
+    return "usage: phase %s; %s. Follow the core rules, \"Usage limits\"." % (phase, status.get("message", "")), key
+
+
+def usage_check(repo):
+    path = os.path.join(USAGE_ACK, re.sub(r"[^A-Za-z0-9]", "-", repo))
+    try:
+        status = json.load(open(USAGE_STATUS))
+    except (OSError, ValueError):
+        return None
+    try:
+        ack = open(path).read().strip()
+    except OSError:
+        ack = None
+    event, key = usage_event(status, ack, time.time())
+    if event:
+        os.makedirs(USAGE_ACK, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(key)
+    return event
+
+
+def usage_line():
+    try:
+        s = json.load(open(USAGE_STATUS))
+    except (OSError, ValueError):
+        return None
+    if time.time() - s.get("updated_at", 0) > USAGE_STALE:
+        return "usage watcher: status is stale (last %s)" % s.get("updated", "?")
+    return "usage watcher: phase %s; %s" % (s.get("phase"), s.get("message", ""))
 
 
 def pr_state(repo, number):
@@ -181,8 +229,15 @@ def main():
         print("lane %s: %s" % (name, "no transcript found" if q is None else "last activity %d min ago" % q))
         if q is not None and q < a.stale_minutes:
             active.add(name)
+    line = usage_line()
+    if line:
+        print(line)
     if a.status:
         return 0
+    if a.hub:
+        event = usage_check(a.repo)
+        if event:
+            done.append(event)
     if done:
         print("\n".join(done))
         return 0
@@ -233,6 +288,10 @@ def main():
             elif name in active:
                 active.discard(name)
                 events.append("lane %s quiet for %d min" % (name, q))
+        if a.hub:
+            event = usage_check(a.repo)
+            if event:
+                events.append(event)
         if events:
             print("\n".join(events))
             return 0

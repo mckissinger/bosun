@@ -30,6 +30,16 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$HOME/.claude/bosun/usage-status.json\" ] && python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/usage-handoff.py phase 2>/dev/null || true"
+          }
+        ]
+      }
     ]
   }
 }

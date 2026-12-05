@@ -12,6 +12,7 @@ Run from the repository root:
 bash -n scripts/*.sh
 claude plugin validate .
 git diff --check
+python3 -m unittest discover -s tests
 python3 scripts/configure-claude-agents.py --project "$PWD" --mode opus --dry-run
 ```
 

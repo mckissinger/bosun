@@ -1,0 +1,260 @@
+"""Phase logic of the usage watcher and its signals (scripts/usage-watch.py, hub-watch.py, usage-handoff.py).
+
+Run: python3 -m unittest discover -s tests
+"""
+import importlib.util
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "scripts", file))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+uw = load("usage_watch", "usage-watch.py")
+hw = load("hub_watch", "hub-watch.py")
+uh = load("usage_handoff", "usage-handoff.py")
+
+NOW = 1_800_000_000.0
+DAY = 86400
+
+
+def win(used, resets=NOW + DAY):
+    return {"used": used, "resets_at": resets}
+
+
+class Phases(unittest.TestCase):
+    def test_thresholds(self):
+        self.assertEqual(uw.phase_for(None, 90, 95), "ok")
+        self.assertEqual(uw.phase_for(89.9, 90, 95), "ok")
+        self.assertEqual(uw.phase_for(90, 90, 95), "wind-down")
+        self.assertEqual(uw.phase_for(94.9, 90, 95), "wind-down")
+        self.assertEqual(uw.phase_for(95, 90, 95), "checkpoint")
+
+    def test_checkpoint_and_later_hold_until_the_switch(self):
+        for held in ("checkpoint", "switching", "exhausted"):
+            self.assertEqual(uw.next_phase(held, 10, 90, 95), held)
+        self.assertEqual(uw.next_phase("wind-down", 96, 90, 95), "checkpoint")
+        self.assertEqual(uw.next_phase("wind-down", 50, 90, 95), "ok")
+
+    def test_fuller_window_counts_and_a_passed_reset_is_zero(self):
+        usage = {"five_hour": win(97, NOW - 1), "seven_day": win(91)}
+        self.assertEqual(uw.worst(usage, NOW)[:2], (91.0, "seven_day"))
+        self.assertEqual(uw.effective(win(99, NOW - 1), NOW), 0.0)
+        self.assertIsNone(uw.effective({}, NOW))
+        self.assertEqual(uw.worst({}, NOW), (None, None, None))
+
+
+class Reading(unittest.TestCase):
+    def rec(self, at, **windows):
+        return {"recorded_at": at, "rate_limits": {k: {"used_percentage": v[0], "resets_at": v[1]}
+                                                   for k, v in windows.items()}}
+
+    def test_newest_value_per_window(self):
+        r = uw.reading([self.rec(NOW - 60, five_hour=(40, 1), seven_day=(80, 2)),
+                        self.rec(NOW - 10, seven_day=(81, 2))], 0, NOW)
+        self.assertEqual(r["seven_day"]["used"], 81)
+        self.assertEqual(r["five_hour"]["used"], 40)
+        self.assertEqual(r["recorded_at"], NOW - 10)
+
+    def test_records_before_a_switch_or_stale_are_ignored(self):
+        self.assertIsNone(uw.reading([self.rec(NOW - 100, seven_day=(99, 2))], NOW - 50, NOW))
+        self.assertIsNone(uw.reading([self.rec(NOW - uw.FRESH - 1, seven_day=(99, 2))], 0, NOW))
+        self.assertIsNone(uw.reading([{"recorded_at": NOW, "rate_limits": None}], 0, NOW))
+
+
+class Pick(unittest.TestCase):
+    names = ["a", "b", "c", "d"]
+
+    def test_most_room_first(self):
+        known = {"a": {"seven_day": win(96)}, "b": {"seven_day": win(40)}, "c": {"seven_day": win(20)}}
+        self.assertEqual(uw.pick_account(self.names, known, "a", NOW, 90)[0], "c")
+
+    def test_unknown_after_known_room(self):
+        known = {"a": {"seven_day": win(96)}, "b": {"seven_day": win(92)}, "c": {"seven_day": win(85)}}
+        self.assertEqual(uw.pick_account(self.names, known, "a", NOW, 90)[0], "c")
+        known["c"] = {"seven_day": win(91)}
+        self.assertEqual(uw.pick_account(self.names, known, "a", NOW, 90)[0], "d")
+
+    def test_current_account_stays_when_its_reset_passed(self):
+        known = {"a": {"seven_day": win(99, NOW - 5)}, "b": {"seven_day": win(10)}}
+        self.assertEqual(uw.pick_account(["a", "b"], known, "a", NOW, 90)[0], "a")
+
+    def test_every_account_full_names_the_earliest_reset(self):
+        known = {"a": {"seven_day": win(96, NOW + 3 * DAY)}, "b": {"seven_day": win(93, NOW + DAY),
+                                                                  "five_hour": win(99, NOW + 3600)}}
+        name, why = uw.pick_account(["a", "b"], known, "a", NOW, 90)
+        self.assertIsNone(name)
+        self.assertIn(uw.stamp(NOW + DAY), why)  # b is free once its later full window resets
+
+    def test_reset_frees_an_account(self):
+        known = {"a": {"seven_day": win(96)}, "b": {"seven_day": win(97, NOW - 1)}}
+        self.assertEqual(uw.pick_account(["a", "b"], known, "a", NOW, 90)[0], "b")
+
+
+class SwitchGate(unittest.TestCase):
+    live = [{"pid": 10, "cwd": "/p"}, {"pid": 11, "cwd": "/p/.claude/worktrees/x"}]
+
+    def test_refuses_while_any_session_is_unmarked(self):
+        marks = {10: {"cycle": 3, "marked_at": NOW - 600}}
+        ready, blockers = uw.switch_ready(self.live, marks, 3, NOW)
+        self.assertFalse(ready)
+        self.assertEqual([(b["pid"], b["why"]) for b in blockers], [(11, "not marked")])
+
+    def test_marks_from_an_earlier_cycle_do_not_count(self):
+        marks = {10: {"cycle": 3, "marked_at": NOW - 600}, 11: {"cycle": 2, "marked_at": NOW - 600}}
+        self.assertFalse(uw.switch_ready(self.live, marks, 3, NOW)[0])
+
+    def test_a_fresh_mark_waits_for_the_grace(self):
+        marks = {10: {"cycle": 3, "marked_at": NOW - 600}, 11: {"cycle": 3, "marked_at": NOW - 5}}
+        ready, blockers = uw.switch_ready(self.live, marks, 3, NOW)
+        self.assertFalse(ready)
+        self.assertIn("marked under", blockers[0]["why"])
+
+    def test_ready_when_all_marked(self):
+        marks = {10: {"cycle": 3, "marked_at": NOW - 600}, 11: {"cycle": 3, "marked_at": NOW - 600}}
+        self.assertEqual(uw.switch_ready(self.live, marks, 3, NOW), (True, []))
+        self.assertEqual(uw.switch_ready([], {}, 3, NOW), (True, []))
+
+    def test_claude_processes(self):
+        yes = [["claude", "--remote-control", "x"], ["/home/u/.local/bin/claude"],
+               ["/home/u/.claude/remote/ccd-cli/2.1.334-abc", "--output-format", "stream-json"],
+               ["node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"]]
+        no = [[], ["/home/u/.claude/remote/srv/abc/server", "--serve"], ["claude-account", "use", "a"],
+              ["python3", "hub-watch.py"], ["bash", "-c", "claude"]]
+        for argv in yes:
+            self.assertTrue(uw.is_claude_cmd(argv), argv)
+        for argv in no:
+            self.assertFalse(uw.is_claude_cmd(argv), argv)
+
+
+class Observe(unittest.TestCase):
+    def setUp(self):
+        self.env = dict(os.environ)
+        os.environ.pop("BOSUN_WIND_DOWN", None)
+        os.environ.pop("BOSUN_CHECKPOINT", None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.env)
+
+    def run_observe(self, status, used, email="a@x", live=(), marks=None, at=None):
+        recs = [{"recorded_at": at or NOW - 30, "rate_limits": {"seven_day": {"used_percentage": used,
+                                                                             "resets_at": NOW + DAY}}}]
+        return uw.observe(status, NOW, recs, {"a": "a@x", "b": "b@x"}, email, list(live), marks or {}, False)
+
+    def test_walks_ok_wind_down_checkpoint(self):
+        s = uw.default_status()
+        self.assertEqual(self.run_observe(s, 50)["phase"], "ok")
+        self.assertEqual(self.run_observe(s, 91)["phase"], "wind-down")
+        self.assertEqual(self.run_observe(s, 95)["phase"], "checkpoint")
+        self.assertEqual(s["next_account"], "b")
+        self.assertEqual(self.run_observe(s, 20)["phase"], "checkpoint")  # held until the switch step
+
+    def test_first_run_keeps_existing_records_and_a_hand_switch_drops_them(self):
+        s = uw.default_status()
+        self.assertEqual(self.run_observe(s, 88, at=NOW - 600)["used"], 88)
+        self.run_observe(s, 88, email="b@x", at=NOW - 600)
+        self.assertEqual(s["account"], "b")
+        self.assertIsNone(s["used"])  # b has no reading of its own yet
+        self.assertEqual(s["accounts"]["a"]["seven_day"]["used"], 88)
+
+    def test_threshold_overrides(self):
+        os.environ["BOSUN_WIND_DOWN"] = "80"
+        os.environ["BOSUN_CHECKPOINT"] = "85"
+        self.assertEqual(self.run_observe(uw.default_status(), 86)["phase"], "checkpoint")
+
+
+class Settle(unittest.TestCase):
+    """The switch step with every side effect mocked: nothing here stops, switches or starts anything."""
+    live = [{"pid": 10, "cwd": "/p"}, {"pid": 11, "cwd": "/p/.claude/worktrees/x"}]
+    marks = {10: {"pid": 10, "cycle": 1, "marked_at": NOW - 600, "role": "hub", "project": "/p", "title": "p hub"},
+             11: {"pid": 11, "cycle": 1, "marked_at": NOW - 600, "role": "lane", "hub_project": "/p"}}
+
+    def status(self, **kw):
+        s = dict(uw.default_status(), phase="checkpoint", account="a", next_account="b", armed=True)
+        s.update(kw)
+        return s
+
+    def settle(self, status, marks, live=None):
+        calls = []
+        with mock.patch.object(uw, "stop_session", side_effect=lambda p, m, d: calls.append(("stop", p["pid"])) or True), \
+                mock.patch.object(uw, "live_sessions", return_value=[]), \
+                mock.patch.object(uw, "start_in_tmux", side_effect=lambda *a: calls.append(("start", a[1])) or "hub-p"), \
+                mock.patch.object(uw, "notify"), mock.patch.object(uw, "log"), \
+                mock.patch.object(uw.subprocess, "run", side_effect=lambda argv, **k: calls.append(tuple(argv)) or
+                                  mock.Mock(returncode=0, stdout="", stderr="")):
+            uw.settle(status, self.live if live is None else live, marks, NOW, False)
+        return calls
+
+    def test_refuses_while_any_session_runs_unmarked(self):
+        s = self.status()
+        calls = self.settle(s, {10: self.marks[10]})
+        self.assertEqual(calls, [])
+        self.assertEqual(s["phase"], "checkpoint")
+        self.assertEqual([w["pid"] for w in s["waiting_on"]], [11])
+
+    def test_unarmed_stops_and_switches_nothing(self):
+        s = self.status(armed=False)
+        self.assertEqual(self.settle(s, self.marks), [])
+        self.assertEqual(s["phase"], "switching")
+        self.assertEqual(s["cycle"], 1)
+
+    def test_no_account_with_room_is_exhausted_and_stops_nothing(self):
+        s = self.status(next_account=None)
+        self.assertEqual(self.settle(s, self.marks), [])
+        self.assertEqual(s["phase"], "exhausted")
+
+    def test_armed_and_all_marked_stops_switches_restarts_hubs(self):
+        s = self.status()
+        calls = self.settle(s, self.marks)
+        self.assertEqual(calls, [("stop", 10), ("stop", 11), ("claude-account", "use", "b"), ("start", "/p")])
+        self.assertEqual((s["phase"], s["account"], s["cycle"]), ("ok", "b", 2))
+        self.assertEqual(s["last_switch"]["from"], "a")
+
+    def test_same_account_after_its_reset_restarts_without_switching(self):
+        s = self.status(next_account="a")
+        calls = self.settle(s, self.marks)
+        self.assertNotIn(("claude-account", "use", "a"), calls)
+        self.assertIn(("start", "/p"), calls)
+
+
+class Signals(unittest.TestCase):
+    status = {"updated_at": NOW, "phase": "wind-down", "cycle": 2, "message": "account a at 91%"}
+
+    def test_hub_watch_reports_each_phase_once(self):
+        event, ack = hw.usage_event(self.status, None, NOW)
+        self.assertIn("phase wind-down", event)
+        self.assertEqual(hw.usage_event(self.status, ack, NOW), (None, ack))
+        event, ack2 = hw.usage_event(dict(self.status, phase="checkpoint"), ack, NOW)
+        self.assertIn("phase checkpoint", event)
+        self.assertEqual(hw.usage_event(dict(self.status, phase="switching"), ack2, NOW)[0], None)
+        self.assertIsNotNone(hw.usage_event(dict(self.status, cycle=3), ack2, NOW)[0])  # next cycle
+
+    def test_hub_watch_ignores_ok_and_a_stale_status(self):
+        self.assertEqual(hw.usage_event(dict(self.status, phase="ok"), None, NOW)[0], None)
+        self.assertEqual(hw.usage_event(self.status, None, NOW + hw.USAGE_STALE + 1)[0], None)
+        self.assertEqual(hw.usage_event(None, None, NOW)[0], None)
+
+    def test_session_hears_each_phase_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            uh.USAGE_DIR = d
+            first = uh.phase_notice("s1", self.status)
+            self.assertIn("Wind down", first)
+            self.assertIsNone(uh.phase_notice("s1", self.status))
+            self.assertIsNotNone(uh.phase_notice("s2", self.status))
+            text = uh.phase_notice("s1", dict(self.status, phase="checkpoint"))
+            self.assertIn("usage-watch.py mark --role lane", text)
+            self.assertIsNone(uh.phase_notice("s1", dict(self.status, phase="switching")))
+            self.assertIsNone(uh.phase_notice("s3", dict(self.status, phase="ok")))
+
+
+if __name__ == "__main__":
+    unittest.main()

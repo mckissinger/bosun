@@ -66,6 +66,7 @@ launch session at the right effort
 | Queue ejection notice | `templates/queue-ejected.yml` | Workflow a queue repository copies: labels a PR the merge queue removed and comments with the reason and the failed jobs |
 | SessionStart hook | `scripts/session-start.sh` | Loads the rules if needed, points at the spec with its provider mode line (when present) and run policy, prints any checkpoint and any usage-limit handoff; on compaction, tells the model to re-read the spec |
 | Usage-limit handoff | `scripts/usage-handoff.py` | Status line recorder, Stop hook (checkpoint before the limit) and StopFailure hook (record the session a limit stopped); see "Usage limits" |
+| Usage watcher | `scripts/usage-watch.py` | Box-wide timer that reads usage, publishes a phase (wind-down, checkpoint), and, when armed, switches to the stored account with most room once every session has checkpointed, then restarts the hubs; see "Usage limits" |
 
 Checkpoints are written to `~/.claude/bosun/checkpoints/<project-slug>.md`.
 
@@ -82,6 +83,16 @@ For people who move work to another Claude account when one runs out. Three part
 
    The SessionStart hook keeps that copy current. To keep your own status line, set `BOSUN_STATUSLINE_NEXT` to its command in the `env` block of the same settings file; Bosun records the usage and passes the input on. At the end of each turn the Stop hook reads the record, and once the 5-hour use reaches `BOSUN_USAGE_5H` (default 85%) or the weekly use reaches `BOSUN_USAGE_7D` (default 90%), it keeps Claude going once per window to update the spec, write the checkpoint with this session's id and transcript, tell you, and stop. Usage arrives only on Pro, Max and Ultra plans and only after a session's first response. Where no status line runs, this part is silent and part 1 still works.
 3. **Pick up.** On the next account, either resume the session (`claude --resume <id>`; full context, with the prompt cache starting cold) or start a new session in the folder: the SessionStart hook prints the checkpoint and the handoff, with the transcript to review. Resuming needs the transcript in that account's config folder, so switch accounts by swapping the login rather than with a separate `CLAUDE_CONFIG_DIR` per account. A resumed session clears the handoff; a new session deletes it once the work is picked up; it stops being shown after 72 hours.
+4. **Switch accounts on a box (optional).** For a Linux machine that runs hubs and lanes for several projects, with your own accounts stored by a login-swapping script such as `claude-account` (logins under `~/.claude-accounts/<name>/`, one shared `~/.claude`). `python3 ~/.claude/bosun/bin/usage-watch.py install` adds a systemd user timer that runs `usage-watch.py tick` every 3 minutes. Each tick reads the newest status-line record for the account in use, keeps the last reading of every other stored account, and writes `~/.claude/bosun/usage-status.json` with the phase:
+
+   - `wind-down` at `BOSUN_WIND_DOWN` (default 90%) on either window: hubs and lanes start nothing new and finish the step they are on;
+   - `checkpoint` at `BOSUN_CHECKPOINT` (default 95%): each lane commits, pushes, writes its checkpoint and marks itself (`usage-watch.py mark`), then each hub writes a hand-off checkpoint, marks itself and ends its turn;
+   - `switching` once every Claude process on the box has marked itself: the watcher stops those idle sessions (`/exit` in their tmux pane, else SIGTERM), runs `claude-account use` for the stored account with the most room (or one with no reading yet), and starts each marked hub fresh in tmux with Remote Control; the hub notifies you and restarts its lanes with `usage-watch.py restart-lanes`;
+   - `exhausted` when no stored account has room: nothing is stopped or switched until the earliest reset.
+
+   Hubs hear the phase through `hub-watch.py --hub`, and every session once per phase through a PostToolUse hook and the Stop hook. Any Claude process that has not marked itself, your own terminal session included, holds the switch. The watcher stops, switches and restarts only when armed (`usage-watch.py arm`; `disarm` undoes it); unarmed, it publishes phases and reports what it would do. `usage-watch.py dry-run` walks the whole loop against the box as it is and changes nothing, and `tick --dry-run` prints one tick. Set `BOSUN_NOTIFY_CMD` in `~/.claude/bosun/usage-watch.env` to have the watcher run a command with a message on a switch or when every account is full; otherwise those go to `~/.claude/bosun/usage-watch.log`.
+
+   Why the status line: Claude Code gives subscription usage to the status line command; its own usage view reads an OAuth usage endpoint (`/api/oauth/usage` in the binary) with the signed-in login. The watcher does not call that endpoint with stored logins: their access tokens expire within hours, so reading them would mean refreshing tokens outside Claude Code, which rotates the very logins the account script keeps, and Anthropic's terms restrict using subscription logins from tools other than Claude Code itself. So an account's reading is only as fresh as its last session's status line, and an account never used under the watcher counts as "no reading yet".
 
 ## The spec
 
@@ -228,13 +239,13 @@ The hub picks one of three shapes per run: one session as before when the run is
 
 ## Status
 
-Version 0.55.0. The [spec](SPEC.md) records the roadmap and outstanding human checks, and the [slice records](slices/) (older slices: the spec's history) hold each slice's verification evidence. Static validation and browser smoke checks are recorded there, along with verified development slices. Full end-to-end checks of host hook behavior remain partially unverified. Do not interpret the version number as a guarantee that every host/model combination has been exercised.
+Version 0.56.0. The [spec](SPEC.md) records the roadmap and outstanding human checks, and the [slice records](slices/) (older slices: the spec's history) hold each slice's verification evidence. Static validation and browser smoke checks are recorded there, along with verified development slices. Full end-to-end checks of host hook behavior remain partially unverified. Do not interpret the version number as a guarantee that every host/model combination has been exercised.
 
 There is no controlled performance benchmark establishing cost, speed, or quality improvements. Those depend on the project, model access and verification workload.
 
 ## Safety and local data
 
-Bosun delegates through your installed tools and their permissions. The lead can edit project files. Review the rules and hooks before enabling them: SessionStart, plus Stop and StopFailure for usage limits, which write under `~/.claude/bosun/` (`usage`, `handoffs`, `bin`).
+Bosun delegates through your installed tools and their permissions. The lead can edit project files. Review the rules and hooks before enabling them: SessionStart, plus Stop, StopFailure and PostToolUse for usage limits, which write under `~/.claude/bosun/` (`usage`, `handoffs`, `bin`). The PostToolUse hook does nothing unless the usage watcher's status file exists. The usage watcher, which you install yourself, writes `usage-status.json`, `usage-sessions`, `restart` and `usage-watch.log` there, and once armed stops marked sessions, switches the stored login and starts sessions in tmux.
 
 Specs and checkpoints can contain project information. Review them before sharing or committing them. Do not include credentials or customer records in a public example or issue. Continuous runs can commit, push, open pull requests, and arm auto-merge on them under the documented run policy; start with one slice.
 

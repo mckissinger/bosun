@@ -421,7 +421,8 @@ def stop_session(proc, mark, dry):
     """Ask a checkpointed, idle session to exit: /exit in its tmux pane, else SIGTERM."""
     pid, pane = proc["pid"], (mark or {}).get("tmux_pane")
     if dry:
-        how = "type /exit in tmux pane %s (%s)" % (pane, (mark or {}).get("tmux")) if pane else "send SIGTERM"
+        how = ("type /exit in tmux pane %s (%s) if the pane still runs it, else SIGTERM" % (pane, (mark or {}).get("tmux"))
+               if pane else "send SIGTERM")
         print("  would stop pid %d (%s, %s): %s" % (pid, (mark or {}).get("role", "?"), proc.get("cwd"), how))
         return True
     if pane and pane_pid(pane) == pid:
@@ -524,14 +525,17 @@ def observe(status, now, records, accounts, email, live, marks, armed):
     """Fold a new reading and the box's sessions into the status. No side effects."""
     wind, ckpt = limits()
     account = account_for_email(email, accounts)
+    if account is None and status.get("account"):
+        account = status["account"]  # ~/.claude.json unreadable or mid-write: not a switch
     hand_switch = bool(status.get("account")) and account != status.get("account")
     if account != status.get("account"):
         # A switch by hand happened after the last tick: from then on, records belong to the new
-        # account, except from sessions that already reported (they keep the login they started with).
+        # account, except from sessions seen reporting before it (they keep the login they started with).
         status["account_since"] = status.get("updated_at", now) if hand_switch else 0
-        status["old_sessions"] = sorted({r.get("_sid") for r in records
-                                         if r.get("recorded_at", 0) < status["account_since"]}) if hand_switch else []
+        status["old_sessions"] = sorted(set(status.get("seen_sessions") or ())) if hand_switch else []
         status["account"] = account
+    status["seen_sessions"] = sorted(set(status.get("old_sessions") or ()) | {
+        r.get("_sid") for r in records if r.get("_sid") and now - r.get("recorded_at", 0) <= FRESH})
     r = reading(records, status.get("account_since", 0), now, set(status.get("old_sessions") or ()))
     known = status.setdefault("accounts", {})
     if account and r:
@@ -633,6 +637,14 @@ def settle(status, live, marks, now, dry):
                 log("stop postponed: pid %d %s" % (proc["pid"], why))
                 return
     for proc in live:
+        if not dry:  # and again right before each stop, since each can take up to 90 s
+            m = load_marks().get(proc["pid"])
+            why = "mark gone" if not m else idle_why(m, time.time())
+            if why:
+                status["phase"] = "checkpoint"
+                status["waiting_on"] = [{"pid": proc["pid"], "cwd": proc["cwd"], "why": why}]
+                log("stop postponed: pid %d %s" % (proc["pid"], why))
+                return
         if not stop_session(proc, marks.get(proc["pid"]), dry):
             notify("Bosun: pid %d (%s) did not exit; switch postponed." % (proc["pid"], proc["cwd"]), dry)
             return

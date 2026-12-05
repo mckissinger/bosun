@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Usage-limit handoff for Bosun. One script, three entry points:
+"""Usage-limit handoff for Bosun. One script, five entry points:
 
   statusline   Status line command (set by the user, see README "Usage limits").
                Records this session's rate_limits to ~/.claude/bosun/usage/<session>.json,

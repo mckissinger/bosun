@@ -1,6 +1,6 @@
 # Usage account switch (2026-12-04)
 
-Status: verify 1 FAIL 2026-12-05, fixed; delta verify pending
+Status: verified 2026-12-05 (delta re-check PASS WITH FOLLOW-UPS, fixed); live switch not yet exercised
 Mode: opus (Opus 5.5 leads and implements).
 
 ## Decisions
@@ -37,6 +37,12 @@ Branch: usage-account-switch
   - F8, dry-run text: the hub line matches hub-watch's, and lanes in tmux show `/exit`.
   - F9: the unit-test step adds about a second to the checks job (the suite runs in under 0.01 s).
   - F10: README "Four parts", and the safety section names `usage-ack`, `usage-watch.armed` and the PreToolUse hook. Nits fixed: the exhausted notice no longer says sessions were stopped; the test restores `USAGE_DIR`.
+- Run 2 (bosun-verifier, claude-opus-5-5, high, delta re-check of 57e726b..260a2d5), 2026-12-05: PASS WITH FOLLOW-UPS; S1–S6 met. Fixed by the lead, with tests:
+  - F6 was still open: a session's record file is overwritten, so its last time could not tell old-login sessions. Each tick now keeps the sessions seen reporting, and a switch by hand excludes those sessions for the rest of the cycle.
+  - F11: an unreadable `~/.claude.json` counted as a switch by hand and dropped every mark. It now keeps the previous account.
+  - F12: sessions on Bosun before 0.56.0 never record turn ends, so they hold the switch. The README says to restart every session on 0.56.0 before arming.
+  - F13: every mark is re-read before each stop, not only once before the loop. A woken turn that has made no tool call and written no transcript for 60 s is still unseen; the core rules ask a marked session that is woken to end its turn quickly.
+  - Nits fixed: the docstring's entry-point count, the README plugin-table row, and the dry run's pane wording.
 - Not exercised live: a real switch (it needs Michael's go and `arm`), `/exit` through tmux, SIGTERM of a desktop-app session, a hub started by the timer, and PostToolUse `additionalContext` reaching the model. A session woken in the seconds between the last re-check and its stop is still possible.
 
 ## Follow-ups
@@ -44,3 +50,5 @@ Branch: usage-account-switch
 - usage-account-switch, 2026-12-05, deferral: install the timer on the box (`python3 ~/.claude/bosun/bin/usage-watch.py install`) after merge, and arm it only on Michael's go; then watch the first real switch.
 
 ## Log
+
+Log: 2026-12-05, usage-account-switch, opus (implemented by lead). Two verify runs: FAIL (kinds: a state that never clears, process lifetime under systemd, an idle check missing, silent waits, rules drift), then delta PASS WITH FOLLOW-UPS (kinds: account attribution, an edge in reading the account, rollout order), both fixed by the lead. bosun-verifier on claude-opus-5-5, high. Route-or-screen done-conditions: 0 of 0.

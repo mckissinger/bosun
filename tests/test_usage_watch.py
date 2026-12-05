@@ -203,14 +203,25 @@ class Observe(unittest.TestCase):
         self.assertEqual(s2["next_account"], "a")  # the switch step restarts hubs on a
 
     def test_sessions_on_the_old_login_are_not_credited_to_the_new_account(self):
+        accts = {"a": "a@x", "b": "b@x"}
         s = uw.default_status()
         old = {"recorded_at": NOW - 500, "_sid": "old", "rate_limits": {"seven_day": {"used_percentage": 90, "resets_at": NOW + DAY}}}
-        uw.observe(s, NOW - 400, [old], {"a": "a@x", "b": "b@x"}, "a@x", [], {}, False)
+        uw.observe(s, NOW - 400, [old], accts, "a@x", [], {}, False)
         s["updated_at"] = NOW - 400
-        later_old = dict(old, recorded_at=NOW - 10, rate_limits={"seven_day": {"used_percentage": 92, "resets_at": NOW + DAY}})
+        # One file per session: the old-login session overwrites its record after the switch.
+        old_now = dict(old, recorded_at=NOW - 10, rate_limits={"seven_day": {"used_percentage": 92, "resets_at": NOW + DAY}})
         new = {"recorded_at": NOW - 20, "_sid": "new", "rate_limits": {"seven_day": {"used_percentage": 3, "resets_at": NOW + DAY}}}
-        uw.observe(s, NOW, [old, later_old, new], {"a": "a@x", "b": "b@x"}, "b@x", [], {}, False)
+        uw.observe(s, NOW, [old_now, new], accts, "b@x", [], {}, False)
         self.assertEqual((s["account"], s["used"]), ("b", 3))
+        uw.observe(s, NOW + 200, [dict(old_now, recorded_at=NOW + 190), new], accts, "b@x", [], {}, False)
+        self.assertEqual(s["used"], 3)  # still excluded on later ticks
+
+    def test_an_unreadable_login_is_not_a_switch(self):
+        s = uw.default_status()
+        self.run_observe(s, 96)
+        cycle = s["cycle"]
+        uw.observe(s, NOW, [], {"a": "a@x", "b": "b@x"}, None, [], {}, True)
+        self.assertEqual((s["account"], s["phase"], s["cycle"]), ("a", "checkpoint", cycle))
 
     def test_a_second_wind_down_is_a_new_episode(self):
         s = uw.default_status()

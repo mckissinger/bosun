@@ -3,8 +3,9 @@
 #   startup/resume/clear/fork: load the core rules if they are not already in ~/.claude/CLAUDE.md,
 #                         point at the project's spec (with its provider mode and run policy), and print any checkpoint.
 #   compact: tell the model to re-read the spec before continuing.
-#   Also: print a usage-limit handoff for this folder (see usage-handoff.py), and keep a
-#   stable copy of usage-handoff.py in ~/.claude/bosun/bin for the status line setting.
+#   Also: print a usage-limit handoff for this folder (see usage-handoff.py), and keep stable
+#   copies of usage-handoff.py and usage-watch.py in ~/.claude/bosun/bin for the status line
+#   setting and the usage watcher's timer.
 dir="${CLAUDE_PROJECT_DIR:-$PWD}"
 plugin_root="$(cd "$(dirname "$0")/.." && pwd)"
 input="$(cat)"
@@ -16,9 +17,11 @@ print(d.get("source") or "startup", d.get("session_id") or "-")' 2>/dev/null)
 EOF
 source_kind="${source_kind:-startup}"
 
-mkdir -p "$HOME/.claude/bosun/bin" 2>/dev/null &&
-  cp -f "$plugin_root/scripts/usage-handoff.py" "$HOME/.claude/bosun/bin/.usage-handoff.py.$$" 2>/dev/null &&
-  mv -f "$HOME/.claude/bosun/bin/.usage-handoff.py.$$" "$HOME/.claude/bosun/bin/usage-handoff.py" 2>/dev/null
+for script in usage-handoff.py usage-watch.py; do
+  mkdir -p "$HOME/.claude/bosun/bin" 2>/dev/null &&
+    cp -f "$plugin_root/scripts/$script" "$HOME/.claude/bosun/bin/.$script.$$" 2>/dev/null &&
+    mv -f "$HOME/.claude/bosun/bin/.$script.$$" "$HOME/.claude/bosun/bin/$script" 2>/dev/null
+done
 
 spec=""
 for candidate in "$dir/SPEC.md" "$dir/docs/SPEC.md" "$dir/docs/spec.md" "$dir/spec/SPEC.md"; do

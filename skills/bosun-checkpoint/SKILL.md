@@ -22,4 +22,6 @@ Preserve, under these headings:
 
 Be complete on these even at the cost of length; keep everything else concise. Condense your own reasoning to what it concluded or produced.
 
+When the box's usage watcher asked for this checkpoint (phase `checkpoint`; core rules, "Usage limits"), a hub's checkpoint is its hand-off for a fresh hub: under "Exactly where things stand" it also lists the run's open PRs and what each waits on, each lane with its worktree, brief, checkpoint and PR, and what waits on the user. After writing it, the session marks itself as that rule says and ends its turn.
+
 After writing, tell the user the path and that the next session in this directory will load it automatically. If the slice is finished rather than paused, delete the file instead of writing one.

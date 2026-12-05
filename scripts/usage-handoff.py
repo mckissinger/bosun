@@ -201,9 +201,9 @@ def claude_pid():
     return None
 
 
-def touch_mark(field, data):
+def touch_mark(field, data, pid=None):
     """Record `field` = now on this session's checkpoint mark, if it has one (usage-watch.py mark)."""
-    pid = claude_pid()
+    pid = pid or claude_pid()
     path = os.path.join(BASE, "usage-sessions", "%d.json" % pid) if pid else None
     mark = read_json(path) if path else None
     if not isinstance(mark, dict):
@@ -218,7 +218,14 @@ def touch_mark(field, data):
 
 def activity(raw):
     # A subagent's tool call counts too: its session is busy.
-    touch_mark("busy_at", json.loads(raw))
+    data = json.loads(raw)
+    pid = claude_pid()
+    if pid:  # tells `usage-watch.py mark` and `sessions` that this session runs the activity hooks
+        marks = os.path.join(BASE, "usage-sessions")
+        os.makedirs(marks, exist_ok=True)
+        with open(os.path.join(marks, "%d.hooks" % pid), "w"):
+            pass
+    touch_mark("busy_at", data, pid)
 
 
 def stop(raw):

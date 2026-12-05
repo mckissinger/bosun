@@ -18,6 +18,15 @@ Box-wide, for a machine where several of your own Claude accounts are stored wit
                      Claude process, tmux session, title and permission mode are found.
   restart-lanes --project DIR [--dry-run]
                      Run by a restarted hub: starts its lanes marked before the switch, in tmux.
+  request-switch [--to NAME]
+                     A switch asked for by hand (from a hub, on the user's word): the next tick
+                     enters checkpoint whatever the usage, and the loop runs as at 95%, switching
+                     to NAME or to the stored account with the most room other than this one.
+  cancel-switch      Withdraws that request. A completed switch clears it.
+  sessions [--project DIR]
+                     Lists the box's live Claude sessions: marked or not, idle or why not, whether
+                     they have Bosun 0.57.0's hooks, their tmux session and title; and the message
+                     a hub sends sessions that have no hooks to tell them.
   status             Prints the status file.
   arm | disarm       Allow or forbid the real stop, switch and restart.
   install            Installs a systemd user timer running `tick` every 3 minutes.
@@ -50,6 +59,7 @@ USAGE_DIR = os.path.join(BASE, "usage")
 MARKS = os.path.join(BASE, "usage-sessions")
 RESTART_DIR = os.path.join(BASE, "restart")
 ARMED = os.path.join(BASE, "usage-watch.armed")
+REQUEST = os.path.join(BASE, "usage-switch-request.json")
 LOG = os.path.join(BASE, "usage-watch.log")
 LOCK = os.path.join(BASE, ".usage-watch.lock")
 ACCOUNTS = os.path.join(HOME, ".claude-accounts")
@@ -60,6 +70,8 @@ WINDOWS = ("five_hour", "seven_day")
 LABEL = {"five_hour": "5-hour", "seven_day": "weekly"}
 FRESH = 30 * 60        # a status-line record older than this is not a current reading
 MARK_GRACE = 60        # seconds after marking before a session counts as stopped at a safe point
+LEGACY_GRACE = 5 * 60  # a session without the activity hooks must be this quiet to count as idle
+HOOKS_FRESH = 10 * 60  # a session's hooks marker newer than this means it runs the activity hooks
 BLOCKED_NOTICE = 20 * 60  # notify once when the switch has waited this long on unmarked or busy sessions
 RANK = {"ok": 0, "wind-down": 1, "checkpoint": 2, "switching": 3, "exhausted": 3}
 
@@ -139,11 +151,14 @@ def reading(records, since, now, exclude=()):
     return out
 
 
-def pick_account(names, known, current, now, wind):
+def pick_account(names, known, current, now, wind, leave=False):
     """Stored account to run on next: the current one if it has room again, else the known
-    account with the most room, else one with no reading yet. Returns (name or None, why)."""
+    account with the most room, else one with no reading yet. Returns (name or None, why).
+    With `leave` (a switch asked for by hand) the current account is never picked."""
     room, unknown, full = [], [], []
     for name in sorted(names):
+        if leave and name == current:
+            continue
         used = worst(known.get(name), now)[0]
         if used is None:
             unknown.append(name)
@@ -181,7 +196,16 @@ def earliest_reset(usage, now, wind):
 def idle_why(m, now, grace=MARK_GRACE):
     """None when a marked session is idle: it ended a turn (Stop hook, `stopped_at`) after it
     marked itself and after its last tool call (PreToolUse hook, `busy_at`), and neither that nor
-    its transcript has moved for `grace` seconds. Otherwise the reason it is not."""
+    its transcript has moved for `grace` seconds. A session without those hooks (Bosun before
+    0.57.0, `hooks` false) counts as idle once its mark and its transcript are LEGACY_GRACE old.
+    Otherwise the reason it is not."""
+    if m.get("hooks") is False and not m.get("stopped_at"):
+        if not m.get("transcript"):
+            return "has no activity hooks and no transcript was found, so it cannot be seen to be idle"
+        quiet = now - max(m.get("marked_at", now), m.get("transcript_mtime", 0))
+        if quiet < LEGACY_GRACE:
+            return "has no activity hooks; idle once its transcript is quiet for %d min" % (LEGACY_GRACE // 60)
+        return None
     stopped = m.get("stopped_at")
     if not stopped or stopped < max(m.get("marked_at", 0), m.get("busy_at", 0)):
         return "has not ended its turn since it marked itself or since its last tool call"
@@ -240,7 +264,9 @@ def slug(path):
 
 def describe_phase(status):
     used, key = status.get("used"), status.get("window")
-    head = "account %s at %s%% of its %s limit (resets %s)" % (
+    req = status.get("request")
+    head = ("a switch was asked for by hand%s; " % (" (to %s)" % req["to"] if req.get("to") else "")) if req else ""
+    head += "account %s at %s%% of its %s limit (resets %s)" % (
         status.get("account") or "unknown", "?" if used is None else round(used),
         LABEL.get(key, "usage"), stamp(status.get("resets_at")))
     nxt = status.get("next_account")
@@ -521,9 +547,11 @@ def default_status():
     return {"cycle": 1, "phase": "ok", "accounts": {}, "account": None, "account_since": 0}
 
 
-def observe(status, now, records, accounts, email, live, marks, armed):
-    """Fold a new reading and the box's sessions into the status. No side effects."""
+def observe(status, now, records, accounts, email, live, marks, armed, request=None):
+    """Fold a new reading, any switch request and the box's sessions into the status. No side effects."""
     wind, ckpt = limits()
+    had_request = bool(status.get("request"))
+    status["request"] = request
     account = account_for_email(email, accounts)
     if account is None and status.get("account"):
         account = status["account"]  # ~/.claude.json unreadable or mid-write: not a switch
@@ -543,19 +571,33 @@ def observe(status, now, records, accounts, email, live, marks, armed):
     used, key, resets = worst(known.get(account), now)
     status.update(used=used, window=key, resets_at=resets, reading_at=(known.get(account) or {}).get("recorded_at"))
     prev = status.get("phase", "ok")
-    if release_held(prev, armed, hand_switch, used, wind):
+    if hand_switch and request:
+        status["request_done"] = True  # switched by hand: the request is met
+        status["request"] = request = None
+    cancelled = had_request and not request and not hand_switch and prev in ("checkpoint", "switching", "exhausted") \
+        and phase_for(used, wind, ckpt) != "checkpoint"
+    if cancelled or (not request and release_held(prev, armed, hand_switch, used, wind)):
         # Sessions that marked themselves before this stay stopped: the watcher restarts hubs only
         # after its own switch. A new cycle means their marks no longer count.
         status["cycle"] = status.get("cycle", 1) + 1
-        status["released"] = {"at": now, "from_phase": prev, "why": "switch by hand" if hand_switch else "reset, unarmed"}
+        status["released"] = {"at": now, "from_phase": prev, "why": "switch by hand" if hand_switch else
+                              "switch request withdrawn" if cancelled else "reset, unarmed"}
         prev = "ok"
     status["phase"] = next_phase(prev, used, wind, ckpt)
+    if request and RANK[status["phase"]] < RANK["checkpoint"]:
+        status["phase"] = "checkpoint"
     if RANK[status["phase"]] >= 1 and RANK.get(prev, 0) == 0:
         status["episode"] = status.get("episode", 0) + 1  # a new wind-down within this cycle
         status["checkpoint_since"] = None
     if status["phase"] == "checkpoint" and not status.get("checkpoint_since"):
         status["checkpoint_since"] = now
-    status["next_account"], status["next_why"] = pick_account(accounts.keys(), known, account, now, wind)
+    if request and request.get("to"):
+        used_to = worst(known.get(request["to"]), now)[0]
+        status["next_account"] = request["to"]
+        status["next_why"] = "asked for by hand (%s)" % ("no reading yet" if used_to is None else "%d%% used" % used_to)
+    else:
+        status["next_account"], status["next_why"] = pick_account(accounts.keys(), known, account, now, wind,
+                                                                  leave=bool(request))
     status["armed"] = armed
     status["thresholds"] = {"wind_down": wind, "checkpoint": ckpt}
     status["live"] = [{"pid": p["pid"], "cwd": p["cwd"], "title": p.get("title"),
@@ -568,7 +610,7 @@ def observe(status, now, records, accounts, email, live, marks, armed):
 
 
 def prune_marks(now, days=8):
-    for path in glob.glob(os.path.join(MARKS, "*.json")):
+    for path in glob.glob(os.path.join(MARKS, "*")):
         try:
             if now - os.path.getmtime(path) > days * 86400:
                 os.remove(path)
@@ -584,7 +626,7 @@ def tick(dry, armed=None):
     armed = os.path.exists(ARMED) if armed is None else armed
     live, marks = live_sessions(), load_marks()  # live is sorted by pid
     prev = status.get("phase")
-    observe(status, now, usage_records(), stored_accounts(), current_email(), live, marks, armed)
+    observe(status, now, usage_records(), stored_accounts(), current_email(), live, marks, armed, read_json(REQUEST))
     if status["phase"] != prev and not dry:
         log("phase %s -> %s: %s" % (prev, status["phase"], describe_phase(status)))
     if RANK.get(status["phase"], 0) >= RANK["checkpoint"]:
@@ -592,8 +634,14 @@ def tick(dry, armed=None):
     status["message"] = describe_phase(status)
     if dry:
         print(json.dumps({k: status.get(k) for k in ("phase", "account", "used", "window", "next_account", "armed",
-                                                   "waiting_on")}, indent=2, default=str))
+                                                   "request", "waiting_on")}, indent=2, default=str))
     else:
+        if status.pop("request_done", False):
+            try:
+                os.remove(REQUEST)
+            except OSError:
+                pass
+            log("switch request met")
         write_json(STATUS, status)
     return status
 
@@ -681,9 +729,29 @@ def settle(status, live, marks, now, dry):
                              "tmux": started}
     status["cycle"] += 1
     status["account"], status["account_since"], status["phase"] = target, now, "ok"
+    if status.get("request"):
+        status["request"], status["request_done"] = None, True
     status["waiting_on"] = []
     log("switched %s -> %s; restarted hubs: %s" % (frm, target, ", ".join(started) or "none"))
     notify("Bosun: switched Claude account %s to %s; restarted %d hub(s)." % (frm, target, len(started)), dry)
+
+
+def has_hooks(pid, now):
+    """Whether this session runs Bosun's activity hook: its PreToolUse hook touches <pid>.hooks."""
+    try:
+        return now - os.path.getmtime(os.path.join(MARKS, "%d.hooks" % pid)) <= HOOKS_FRESH
+    except OSError:
+        return False
+
+
+def own_transcript(cwd):
+    """The newest transcript in this folder's project directory, when written in the last 2 minutes:
+    the calling session's own, since it just ran the tool that runs this."""
+    files = glob.glob(os.path.join(HOME, ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd), "*.jsonl"))
+    if not files:
+        return None
+    newest = max(files, key=os.path.getmtime)
+    return newest if time.time() - os.path.getmtime(newest) <= 120 else None
 
 
 def find_claude_pid():
@@ -715,14 +783,18 @@ def cmd_mark(a):
         "permission_mode": a.permission_mode or arg_value(argv, "--permission-mode") or "auto",
         "hub_project": os.path.abspath(os.path.expanduser(a.hub_project)) if a.hub_project else None,
         "brief": os.path.abspath(os.path.expanduser(a.brief)) if a.brief else None,
-        "session_id": a.session_id, "transcript": a.transcript,
+        "session_id": a.session_id, "transcript": a.transcript or own_transcript(cwd),
+        "hooks": has_hooks(pid, time.time()),
     }
     if a.role == "lane" and not mark["hub_project"]:
         print("usage-watch: a lane gives --hub-project (its hub's project folder) so the hub can restart it")
         return 2
     write_json(os.path.join(MARKS, "%d.json" % pid), mark)
     print("marked pid %d as a checkpointed %s (cycle %d, %s). End your turn now; the watcher stops this session "
-          "once every Claude session on the box has marked itself." % (pid, a.role, mark["cycle"], title))
+          "once every Claude session on the box has marked itself and gone idle." % (pid, a.role, mark["cycle"], title))
+    if not mark["hooks"]:
+        print("This session has no Bosun activity hooks (started before 0.57.0), so the watcher counts it idle "
+              "once its transcript has been quiet for %d minutes. Do not start more work." % (LEGACY_GRACE // 60))
     return 0
 
 
@@ -751,6 +823,77 @@ def cmd_restart_lanes(a):
     return 0
 
 
+def cmd_request(a):
+    accounts = stored_accounts()
+    current = account_for_email(current_email(), accounts)
+    if a.to and a.to not in accounts:
+        print("usage-watch: no stored account %s; stored: %s" % (a.to, ", ".join(sorted(accounts)) or "none"))
+        return 2
+    if a.to and a.to == current:
+        print("usage-watch: %s is the account in use already" % a.to)
+        return 2
+    if not a.to and len([n for n in accounts if n != current]) == 0:
+        print("usage-watch: no other stored account to switch to")
+        return 2
+    write_json(REQUEST, {"at": time.time(), "to": a.to, "from": current, "by": a.by})
+    log("switch requested%s by %s" % (" to " + a.to if a.to else "", a.by or "?"))
+    armed = os.path.exists(ARMED)
+    print("Switch requested%s. At its next tick (within about 3 minutes) the watcher enters checkpoint: every "
+          "session is told to checkpoint and mark itself, and once every live Claude session has marked itself and "
+          "gone idle it switches and restarts the marked hubs.%s Withdraw with `usage-watch.py cancel-switch`."
+          % (" to " + a.to if a.to else " to the stored account with the most room",
+             "" if armed else " The watcher is NOT armed, so it will stop at that point and switch nothing until "
+             "`usage-watch.py arm`."))
+    return 0
+
+
+def cmd_cancel(_a):
+    if not os.path.exists(REQUEST):
+        print("no switch request to withdraw")
+        return 0
+    os.remove(REQUEST)
+    log("switch request withdrawn")
+    print("Switch request withdrawn. Below 95% the next tick leaves checkpoint and starts a new cycle; sessions that "
+          "already marked themselves and stopped stay stopped, so tell each to carry on (or restart it).")
+    return 0
+
+
+def cmd_sessions(a):
+    now = time.time()
+    status = read_json(STATUS) or default_status()
+    cycle, marks = status.get("cycle", 1), load_marks()
+    project = os.path.abspath(os.path.expanduser(a.project)) if a.project else None
+    rows = []
+    for p in live_sessions():
+        if project and not (p["cwd"] or "").startswith(project):
+            continue
+        m = marks.get(p["pid"])
+        marked = bool(m and m.get("cycle") == cycle)
+        state = ("idle" if not idle_why(m, now) else "busy: " + idle_why(m, now)) if marked else "not marked"
+        hooks = has_hooks(p["pid"], now) or bool(m and m.get("stopped_at"))
+        pane, tmux = proc_tmux(p["pid"])
+        rows.append((p, state, hooks, tmux, pane))
+        print("pid %-8d %-10s %-12s tmux %-16s %s\n             %s" % (
+            p["pid"], "marked" if marked else "unmarked", "hooks" if hooks else "no hooks", tmux or "-",
+            p.get("title") or "(no title)", p["cwd"]) + ("" if state in ("not marked",) else "\n             " + state))
+    print("\n%d live session(s); phase %s, cycle %d." % (len(rows), status.get("phase"), cycle))
+    if any(not h for _, _, h, _, _ in rows):
+        print("\nSessions marked \"no hooks\" started before Bosun 0.57.0: those before 0.56.0 hear no phase at all, and "
+              "the watcher can see none of them go idle except by a quiet transcript. Send each this message "
+              "(SendMessage to its title; for one you cannot reach, tell the user its tmux session):\n")
+        print(LEGACY_MESSAGE)
+    return 0
+
+
+LEGACY_MESSAGE = (
+    "Bosun usage switch: checkpoint now, at the next safe point and never mid-edit. Commit and push your work to "
+    "your branch, bring your slice record up to date, write /bosun-checkpoint, then run "
+    "`python3 ~/.claude/bosun/bin/usage-watch.py mark --role lane --hub-project <your hub's project folder>` "
+    "(add `--brief <file>` if your prompt came from one; a hub or other session uses `--role hub` or `--role other`) "
+    "and end your turn. Start nothing new. The watcher switches accounts once every session has marked itself and "
+    "gone idle, and your hub restarts you from your checkpoint.")
+
+
 def guess_marks(live, cycle, now):
     """Dry run only: what marks would look like if every live session marked itself now."""
     marks, hubs = {}, set()
@@ -770,14 +913,16 @@ def guess_marks(live, cycle, now):
     return marks
 
 
-def cmd_dry_run(_a):
+def cmd_dry_run(a):
     wind, ckpt = limits()
     now = time.time()
     status = read_json(STATUS) or default_status()
     accounts, live = stored_accounts(), live_sessions()
     real_marks = load_marks()
     print("Dry run: nothing is written, stopped, switched or started.\n")
-    observe(status, now, usage_records(), accounts, current_email(), live, real_marks, True)
+    if a.request:
+        return dry_run_request(a, status, now, accounts, live, real_marks)
+    observe(status, now, usage_records(), accounts, current_email(), live, real_marks, True, read_json(REQUEST))
     print("1. Now: %s; phase %s." % (describe_phase(status), status["phase"]))
     known = status["accounts"]
     for name in sorted(accounts):
@@ -809,6 +954,34 @@ def cmd_dry_run(_a):
     for m in sorted(marks.values(), key=lambda m: m["cwd"]):
         if m["role"] == "lane":
             print("   %s in %s" % (m["title"], m["cwd"]))
+    print("\nArmed now: %s (%s)." % (os.path.exists(ARMED), ARMED))
+    return 0
+
+
+def dry_run_request(a, status, now, accounts, live, real_marks):
+    """The loop after `request-switch [--to NAME]`, from the usage as it is now."""
+    if a.to and a.to not in accounts:
+        print("no stored account %s" % a.to)
+        return 2
+    observe(status, now, usage_records(), accounts, current_email(), live, real_marks, True, read_json(REQUEST))
+    print("1. Now: %s; phase %s." % (describe_phase(status), status["phase"]))
+    req = {"at": now, "to": a.to, "from": status.get("account"), "by": "dry run"}
+    sim = observe(json.loads(json.dumps(status)), now, usage_records(), accounts, current_email(), live, real_marks,
+                  True, req)
+    sim["message"] = describe_phase(sim)
+    print("\n2. After `request-switch%s`, the next tick: phase %s (episode %s). hub-watch wakes each hub with:\n   %s"
+          % (" --to " + a.to if a.to else "", sim["phase"], sim.get("episode"), hub_line(sim)))
+    print("   Next account: %s (%s)." % (sim.get("next_account"), sim.get("next_why")))
+    ready, blockers = switch_ready(live, real_marks, sim["cycle"], now)
+    print("\n3. The switch waits for these %d live sessions to mark themselves and go idle:" % len(blockers))
+    for b in blockers:
+        pane, tmux = proc_tmux(b["pid"])
+        print("     pid %d  %s  %s  tmux %s  (%s)" % (b["pid"], b["cwd"], b.get("title") or "", tmux or "-", b["why"]))
+    print("\n4. Supposing every one of them marks itself, the switch step:")
+    marks = dict(guess_marks(live, sim["cycle"], now))
+    marks.update({p: m for p, m in real_marks.items() if m.get("cycle") == sim["cycle"]})
+    settle(sim, live, marks, now, True)
+    print("   and the request file is removed, so the next cycle runs on usage alone.")
     print("\nArmed now: %s (%s)." % (os.path.exists(ARMED), ARMED))
     return 0
 
@@ -851,7 +1024,15 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("tick")
     t.add_argument("--dry-run", action="store_true")
-    sub.add_parser("dry-run")
+    d = sub.add_parser("dry-run")
+    d.add_argument("--request", action="store_true", help="walk the loop after request-switch")
+    d.add_argument("--to", help="with --request: the account asked for")
+    q = sub.add_parser("request-switch")
+    q.add_argument("--to", help="stored account to switch to (default: the one with the most room)")
+    q.add_argument("--by", help="who asked, for the log (a hub's title)")
+    sub.add_parser("cancel-switch")
+    se = sub.add_parser("sessions")
+    se.add_argument("--project", help="only sessions under this folder")
     m = sub.add_parser("mark")
     m.add_argument("--role", choices=("hub", "lane", "other"), required=True)
     m.add_argument("--title", help="session title (default: its --remote-control title)")
@@ -898,8 +1079,8 @@ def main():
         log("disarmed")
         print("disarmed: the watcher reports phases but never stops, switches or restarts")
         return 0
-    return {"dry-run": cmd_dry_run, "mark": cmd_mark, "restart-lanes": cmd_restart_lanes,
-            "install": cmd_install}[a.cmd](a)
+    return {"dry-run": cmd_dry_run, "mark": cmd_mark, "restart-lanes": cmd_restart_lanes, "install": cmd_install,
+            "request-switch": cmd_request, "cancel-switch": cmd_cancel, "sessions": cmd_sessions}[a.cmd](a)
 
 
 if __name__ == "__main__":

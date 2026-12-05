@@ -46,7 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -d \"$HOME/.claude/bosun/usage-sessions\" ] && python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/usage-handoff.py activity 2>/dev/null || true"
+            "command": "[ -f \"$HOME/.claude/bosun/usage-status.json\" ] && python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/usage-handoff.py activity 2>/dev/null || true"
           }
         ]
       }

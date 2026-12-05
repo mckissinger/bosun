@@ -239,6 +239,104 @@ class Observe(unittest.TestCase):
         self.assertEqual(self.run_observe(uw.default_status(), 86)["phase"], "checkpoint")
 
 
+class Request(unittest.TestCase):
+    accts = {"a": "a@x", "b": "b@x", "c": "c@x"}
+
+    def obs(self, s, used, req, armed=True, email="a@x"):
+        recs = [{"recorded_at": NOW - 30, "_sid": "s", "rate_limits": {"seven_day": {"used_percentage": used,
+                                                                                     "resets_at": NOW + DAY}}}]
+        return uw.observe(s, NOW, recs, self.accts, email, [], {}, armed, req)
+
+    def test_a_request_enters_checkpoint_at_any_usage(self):
+        s = uw.default_status()
+        self.obs(s, 20, None)
+        self.assertEqual(s["phase"], "ok")
+        self.obs(s, 20, {"at": NOW})
+        self.assertEqual(s["phase"], "checkpoint")
+        self.assertEqual(s["episode"], 1)
+        self.assertIn("asked for by hand", uw.describe_phase(s))
+        self.assertNotEqual(s["next_account"], "a")  # never the account it leaves
+
+    def test_named_account_is_the_target(self):
+        s = uw.default_status()
+        s["accounts"] = {"b": {"seven_day": win(10)}, "c": {"seven_day": win(50)}}
+        self.obs(s, 20, {"at": NOW, "to": "c"})
+        self.assertEqual(s["next_account"], "c")
+        self.assertIn("50% used", s["next_why"])
+        self.obs(s, 20, {"at": NOW})
+        self.assertEqual(s["next_account"], "b")
+
+    def test_leaving_with_no_other_room_is_exhausted(self):
+        self.assertEqual(uw.pick_account(["a", "b"], {"b": {"seven_day": win(97)}}, "a", NOW, 90, leave=True)[0], None)
+        self.assertEqual(uw.pick_account(["a"], {}, "a", NOW, 90, leave=True)[0], None)
+        self.assertEqual(uw.pick_account(["a", "b"], {"a": {"seven_day": win(5)}}, "a", NOW, 90)[0], "a")
+
+    def test_a_requested_hold_survives_a_reset_unarmed(self):
+        s = uw.default_status()
+        self.obs(s, 20, {"at": NOW}, armed=False)
+        self.obs(s, 20, {"at": NOW}, armed=False)
+        self.assertEqual(s["phase"], "checkpoint")
+
+    def test_withdrawing_the_request_releases_the_hold(self):
+        s = uw.default_status()
+        self.obs(s, 20, {"at": NOW})
+        cycle = s["cycle"]
+        self.obs(s, 20, None)
+        self.assertEqual((s["phase"], s["cycle"], s["released"]["why"]), ("ok", cycle + 1, "switch request withdrawn"))
+
+    def test_withdrawing_above_the_checkpoint_mark_keeps_the_hold(self):
+        s = uw.default_status()
+        self.obs(s, 96, {"at": NOW})
+        self.obs(s, 96, None)
+        self.assertEqual(s["phase"], "checkpoint")
+
+    def test_a_switch_by_hand_meets_the_request(self):
+        s = uw.default_status()
+        self.obs(s, 20, {"at": NOW})
+        s["updated_at"] = NOW - 100
+        self.obs(s, 20, {"at": NOW}, email="b@x")
+        self.assertTrue(s["request_done"])
+        self.assertIsNone(s["request"])
+        self.assertEqual(s["phase"], "ok")
+
+    def test_a_request_made_after_a_switch_by_hand_stands(self):
+        s = uw.default_status()
+        self.obs(s, 20, None)
+        s["updated_at"] = NOW - 100
+        self.obs(s, 20, {"at": NOW, "to": "c", "from": "b"}, email="b@x")
+        self.assertEqual((s["phase"], s["next_account"]), ("checkpoint", "c"))
+        self.assertFalse(s.get("request_done"))
+
+    def test_completed_switch_clears_the_request(self):
+        s = dict(uw.default_status(), phase="checkpoint", account="a", next_account="b", armed=True,
+                 request={"at": NOW})
+        marks = {10: {"pid": 10, "cycle": 1, "marked_at": NOW - 600, "stopped_at": NOW - 300, "role": "other"}}
+        with mock.patch.object(uw, "load_marks", return_value=marks), mock.patch.object(uw.time, "time", return_value=NOW), \
+                mock.patch.object(uw, "stop_session", return_value=True), mock.patch.object(uw, "live_sessions", return_value=[]), \
+                mock.patch.object(uw, "notify"), mock.patch.object(uw, "log"), \
+                mock.patch.object(uw.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+            uw.settle(s, [{"pid": 10, "cwd": "/p"}], marks, NOW, False)
+        self.assertEqual((s["account"], s["phase"], s["request"], s["request_done"]), ("b", "ok", None, True))
+
+
+class LegacyIdle(unittest.TestCase):
+    def test_a_session_without_hooks_is_idle_once_quiet(self):
+        m = {"hooks": False, "marked_at": NOW - 400, "transcript": "/t.jsonl", "transcript_mtime": NOW - 350}
+        self.assertIsNone(uw.idle_why(m, NOW))
+        self.assertIn("quiet for 5 min", uw.idle_why(dict(m, transcript_mtime=NOW - 30), NOW))
+        self.assertIn("quiet for 5 min", uw.idle_why(dict(m, marked_at=NOW - 100), NOW))
+        self.assertIn("no transcript", uw.idle_why(dict(m, transcript=None), NOW))
+
+    def test_hook_records_win_when_present(self):
+        # A 0.56.0 session has the Stop and PreToolUse hooks but not the hooks marker: its records count.
+        m = {"hooks": False, "marked_at": NOW - 400, "stopped_at": NOW - 10, "busy_at": NOW - 20}
+        self.assertIn("active under", uw.idle_why(m, NOW))
+        mid_call = {"hooks": False, "marked_at": NOW - 360, "busy_at": NOW - 330, "transcript": "/t",
+                    "transcript_mtime": NOW - 330}  # in a tool call longer than 5 minutes
+        self.assertIn("has not ended its turn", uw.idle_why(mid_call, NOW))
+        self.assertIsNone(uw.idle_why({"marked_at": NOW - 400, "stopped_at": NOW - 300}, NOW))
+
+
 class Settle(unittest.TestCase):
     """The switch step with every side effect mocked: nothing here stops, switches or starts anything."""
     live = [{"pid": 10, "cwd": "/p"}, {"pid": 11, "cwd": "/p/.claude/worktrees/x"}]

@@ -9,8 +9,11 @@
   limit-hit    StopFailure hook (matcher rate_limit). Records the stopped session for this
                folder in ~/.claude/bosun/handoffs/<slug>/<session>.json; session-start.sh prints it.
   phase        PostToolUse hook. Where the box's usage watcher runs (usage-watch.py), tells the
-               session once per phase (wind-down, checkpoint) what to do, mid-turn. The Stop hook
-               does the same at the end of a turn instead of its own threshold check.
+               session once per phase (wind-down, checkpoint, back to ok) what to do, mid-turn. The
+               Stop hook does the same at the end of a turn instead of its own threshold check.
+  activity     PreToolUse hook. For a session that marked itself checkpointed (usage-watch.py
+               mark), records the time of each tool call; the Stop hook records each turn's end.
+               The watcher stops only sessions whose last turn ended after both.
 
 Thresholds: BOSUN_USAGE_5H (default 85) and BOSUN_USAGE_7D (default 90), in percent.
 It never fails a hook: any error exits 0 with no output.
@@ -134,6 +137,7 @@ PHASE_TEXT = {
     "wind-down": (
         "Wind down: start no new slice, lane, verify run or long job, and finish the step you are on. "
         "A hub tells each lane the same and starts no lanes."),
+    "ok": "Usage is back under the wind-down mark (a limit reset): the wind-down is over, carry on.",
     "checkpoint": (
         "Checkpoint now, at the next safe point and never mid-edit. A lane: commit and push its work to its "
         "branch, update its slice record, write /bosun-checkpoint, then run "
@@ -147,13 +151,17 @@ PHASE_TEXT = {
 
 
 def phase_notice(session_id, status):
-    """The once-per-cycle-and-phase message for this session, or None."""
+    """The once-per-episode-and-phase message for this session, or None. "ok" only follows a wind-down
+    this session was told about in the same episode."""
     phase = status.get("phase")
     phase = "checkpoint" if phase in ("switching", "exhausted") else phase
     if phase not in PHASE_TEXT:
         return None
-    marker = os.path.join(USAGE_DIR, "%s.box.%s.%s.told" % (session_id, status.get("cycle"), phase))
+    episode = "%s.%s" % (status.get("cycle"), status.get("episode", 0))
+    marker = os.path.join(USAGE_DIR, "%s.box.%s.%s.told" % (session_id, episode, phase))
     if os.path.exists(marker):
+        return None
+    if phase == "ok" and not os.path.exists(os.path.join(USAGE_DIR, "%s.box.%s.wind-down.told" % (session_id, episode))):
         return None
     os.makedirs(USAGE_DIR, exist_ok=True)
     open(marker, "w").close()
@@ -174,8 +182,52 @@ def phase(raw):
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
 
 
+def claude_pid():
+    """The Claude Code process running this hook (walking up from the hook's parent)."""
+    pid = os.getppid()
+    for _ in range(6):
+        try:
+            argv = open("/proc/%d/cmdline" % pid, "rb").read().split(b"\0")
+            ppid = int(open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+        exe = argv[0].decode(errors="replace") if argv else ""
+        if os.path.basename(exe) == "claude" or "/ccd-cli/" in exe or any(
+                a.endswith(b"@anthropic-ai/claude-code/cli.js") for a in argv[1:2]):
+            return pid
+        if ppid <= 1:
+            return None
+        pid = ppid
+    return None
+
+
+def touch_mark(field, data):
+    """Record `field` = now on this session's checkpoint mark, if it has one (usage-watch.py mark)."""
+    pid = claude_pid()
+    path = os.path.join(BASE, "usage-sessions", "%d.json" % pid) if pid else None
+    mark = read_json(path) if path else None
+    if not isinstance(mark, dict):
+        return
+    mark[field] = time.time()
+    if data.get("transcript_path") and not mark.get("transcript"):
+        mark["transcript"] = data["transcript_path"]
+    if data.get("session_id") and not mark.get("session_id"):
+        mark["session_id"] = data["session_id"]
+    write_json(path, mark)
+
+
+def activity(raw):
+    # A subagent's tool call counts too: its session is busy.
+    touch_mark("busy_at", json.loads(raw))
+
+
 def stop(raw):
     data = json.loads(raw)
+    if not data.get("agent_id"):
+        try:
+            touch_mark("stopped_at", data)
+        except Exception:
+            pass
     if data.get("stop_hook_active") or data.get("agent_id"):
         return
     status = box_status()
@@ -246,7 +298,8 @@ def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     raw = sys.stdin.read()
     try:
-        {"statusline": statusline, "stop": stop, "limit-hit": limit_hit, "phase": phase}[mode](raw)
+        {"statusline": statusline, "stop": stop, "limit-hit": limit_hit, "phase": phase,
+         "activity": activity}[mode](raw)
     except Exception:  # a broken hook must never block a session
         if mode == "statusline":
             print("")

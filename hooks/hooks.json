@@ -40,6 +40,16 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"$HOME/.claude/bosun/usage-sessions\" ] && python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/usage-handoff.py activity 2>/dev/null || true"
+          }
+        ]
+      }
     ]
   }
 }

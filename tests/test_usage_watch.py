@@ -103,23 +103,32 @@ class SwitchGate(unittest.TestCase):
     live = [{"pid": 10, "cwd": "/p"}, {"pid": 11, "cwd": "/p/.claude/worktrees/x"}]
 
     def test_refuses_while_any_session_is_unmarked(self):
-        marks = {10: {"cycle": 3, "marked_at": NOW - 600}}
+        marks = {10: {"cycle": 3, "marked_at": NOW - 600, "stopped_at": NOW - 300}}
         ready, blockers = uw.switch_ready(self.live, marks, 3, NOW)
         self.assertFalse(ready)
         self.assertEqual([(b["pid"], b["why"]) for b in blockers], [(11, "not marked")])
 
     def test_marks_from_an_earlier_cycle_do_not_count(self):
-        marks = {10: {"cycle": 3, "marked_at": NOW - 600}, 11: {"cycle": 2, "marked_at": NOW - 600}}
+        marks = {10: {"cycle": 3, "marked_at": NOW - 600, "stopped_at": NOW - 300}, 11: {"cycle": 2, "marked_at": NOW - 600, "stopped_at": NOW - 300}}
         self.assertFalse(uw.switch_ready(self.live, marks, 3, NOW)[0])
 
-    def test_a_fresh_mark_waits_for_the_grace(self):
-        marks = {10: {"cycle": 3, "marked_at": NOW - 600}, 11: {"cycle": 3, "marked_at": NOW - 5}}
-        ready, blockers = uw.switch_ready(self.live, marks, 3, NOW)
-        self.assertFalse(ready)
-        self.assertIn("marked under", blockers[0]["why"])
+    def test_a_marked_session_must_be_idle(self):
+        done = {"cycle": 3, "marked_at": NOW - 600, "stopped_at": NOW - 300}
+        cases = [
+            ({"cycle": 3, "marked_at": NOW - 600}, "has not ended its turn"),                       # never stopped
+            (dict(done, busy_at=NOW - 200), "has not ended its turn"),                            # woken: a tool call after the stop
+            (dict(done, stopped_at=NOW - 10, busy_at=NOW - 20), "active under"),                   # ended a turn seconds ago
+            (dict(done, transcript_mtime=NOW - 5), "active under"),                                # still writing its transcript
+        ]
+        for mark, why in cases:
+            ready, blockers = uw.switch_ready(self.live, {10: done, 11: mark}, 3, NOW)
+            self.assertFalse(ready, mark)
+            self.assertEqual(blockers[0]["pid"], 11)
+            self.assertIn(why, blockers[0]["why"], mark)
+        self.assertTrue(uw.switch_ready(self.live, {10: done, 11: dict(done, busy_at=NOW - 400)}, 3, NOW)[0])
 
     def test_ready_when_all_marked(self):
-        marks = {10: {"cycle": 3, "marked_at": NOW - 600}, 11: {"cycle": 3, "marked_at": NOW - 600}}
+        marks = {10: {"cycle": 3, "marked_at": NOW - 600, "stopped_at": NOW - 300}, 11: {"cycle": 3, "marked_at": NOW - 600, "stopped_at": NOW - 300}}
         self.assertEqual(uw.switch_ready(self.live, marks, 3, NOW), (True, []))
         self.assertEqual(uw.switch_ready([], {}, 3, NOW), (True, []))
 
@@ -156,7 +165,9 @@ class Observe(unittest.TestCase):
         self.assertEqual(self.run_observe(s, 91)["phase"], "wind-down")
         self.assertEqual(self.run_observe(s, 95)["phase"], "checkpoint")
         self.assertEqual(s["next_account"], "b")
-        self.assertEqual(self.run_observe(s, 20)["phase"], "checkpoint")  # held until the switch step
+        recs = [{"recorded_at": NOW - 30, "rate_limits": {"seven_day": {"used_percentage": 20, "resets_at": NOW + DAY}}}]
+        uw.observe(s, NOW, recs, {"a": "a@x", "b": "b@x"}, "a@x", [], {}, True)
+        self.assertEqual(s["phase"], "checkpoint")  # armed: held until the switch step
 
     def test_first_run_keeps_existing_records_and_a_hand_switch_drops_them(self):
         s = uw.default_status()
@@ -165,6 +176,51 @@ class Observe(unittest.TestCase):
         self.assertEqual(s["account"], "b")
         self.assertIsNone(s["used"])  # b has no reading of its own yet
         self.assertEqual(s["accounts"]["a"]["seven_day"]["used"], 88)
+
+    def test_unarmed_hold_ends_at_a_reset_and_on_a_switch_by_hand(self):
+        s = uw.default_status()
+        self.run_observe(s, 96)
+        s["phase"] = "switching"  # unarmed, all marked
+        self.run_observe(s, 96)
+        self.assertEqual(s["phase"], "switching")
+        cycle = s["cycle"]
+        s["updated_at"] = NOW - 100
+        self.run_observe(s, 0, email="b@x", at=NOW - 50)  # switched by hand; b's first record
+        self.assertEqual((s["phase"], s["cycle"], s["account"]), ("ok", cycle + 1, "b"))
+        self.assertEqual(s["used"], 0)  # b's record after the last tick counts
+        self.run_observe(s, 97, email="b@x")
+        self.assertEqual(s["phase"], "checkpoint")
+        s["accounts"]["b"]["seven_day"]["resets_at"] = NOW - 1  # b's week resets, unarmed
+        s2 = uw.observe(s, NOW, [], {"a": "a@x", "b": "b@x"}, "b@x", [], {}, False)
+        self.assertEqual((s2["phase"], s2["cycle"]), ("ok", cycle + 2))
+
+    def test_armed_hold_waits_for_the_switch_step_across_a_reset(self):
+        s = uw.default_status()
+        self.run_observe(s, 96)
+        s["accounts"]["a"]["seven_day"]["resets_at"] = NOW - 1
+        s2 = uw.observe(s, NOW, [], {"a": "a@x", "b": "b@x"}, "a@x", [], {}, True)
+        self.assertEqual(s2["phase"], "checkpoint")
+        self.assertEqual(s2["next_account"], "a")  # the switch step restarts hubs on a
+
+    def test_sessions_on_the_old_login_are_not_credited_to_the_new_account(self):
+        s = uw.default_status()
+        old = {"recorded_at": NOW - 500, "_sid": "old", "rate_limits": {"seven_day": {"used_percentage": 90, "resets_at": NOW + DAY}}}
+        uw.observe(s, NOW - 400, [old], {"a": "a@x", "b": "b@x"}, "a@x", [], {}, False)
+        s["updated_at"] = NOW - 400
+        later_old = dict(old, recorded_at=NOW - 10, rate_limits={"seven_day": {"used_percentage": 92, "resets_at": NOW + DAY}})
+        new = {"recorded_at": NOW - 20, "_sid": "new", "rate_limits": {"seven_day": {"used_percentage": 3, "resets_at": NOW + DAY}}}
+        uw.observe(s, NOW, [old, later_old, new], {"a": "a@x", "b": "b@x"}, "b@x", [], {}, False)
+        self.assertEqual((s["account"], s["used"]), ("b", 3))
+
+    def test_a_second_wind_down_is_a_new_episode(self):
+        s = uw.default_status()
+        self.run_observe(s, 91)
+        first = s["episode"]
+        self.run_observe(s, 91)
+        self.assertEqual(s["episode"], first)
+        self.run_observe(s, 40)
+        self.run_observe(s, 92)
+        self.assertEqual(s["episode"], first + 1)
 
     def test_threshold_overrides(self):
         os.environ["BOSUN_WIND_DOWN"] = "80"
@@ -175,17 +231,19 @@ class Observe(unittest.TestCase):
 class Settle(unittest.TestCase):
     """The switch step with every side effect mocked: nothing here stops, switches or starts anything."""
     live = [{"pid": 10, "cwd": "/p"}, {"pid": 11, "cwd": "/p/.claude/worktrees/x"}]
-    marks = {10: {"pid": 10, "cycle": 1, "marked_at": NOW - 600, "role": "hub", "project": "/p", "title": "p hub"},
-             11: {"pid": 11, "cycle": 1, "marked_at": NOW - 600, "role": "lane", "hub_project": "/p"}}
+    marks = {10: {"pid": 10, "cycle": 1, "marked_at": NOW - 600, "stopped_at": NOW - 300, "role": "hub", "project": "/p", "title": "p hub"},
+             11: {"pid": 11, "cycle": 1, "marked_at": NOW - 600, "stopped_at": NOW - 300, "role": "lane", "hub_project": "/p"}}
 
     def status(self, **kw):
         s = dict(uw.default_status(), phase="checkpoint", account="a", next_account="b", armed=True)
         s.update(kw)
         return s
 
-    def settle(self, status, marks, live=None):
+    def settle(self, status, marks, live=None, on_disk=None):
         calls = []
-        with mock.patch.object(uw, "stop_session", side_effect=lambda p, m, d: calls.append(("stop", p["pid"])) or True), \
+        with mock.patch.object(uw, "load_marks", return_value=marks if on_disk is None else on_disk), \
+                mock.patch.object(uw.time, "time", return_value=NOW), \
+                mock.patch.object(uw, "stop_session", side_effect=lambda p, m, d: calls.append(("stop", p["pid"])) or True), \
                 mock.patch.object(uw, "live_sessions", return_value=[]), \
                 mock.patch.object(uw, "start_in_tmux", side_effect=lambda *a: calls.append(("start", a[1])) or "hub-p"), \
                 mock.patch.object(uw, "notify"), mock.patch.object(uw, "log"), \
@@ -200,6 +258,13 @@ class Settle(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(s["phase"], "checkpoint")
         self.assertEqual([w["pid"] for w in s["waiting_on"]], [11])
+
+    def test_a_session_woken_after_the_gate_is_not_stopped(self):
+        s = self.status()
+        woken = {**self.marks, 11: dict(self.marks[11], busy_at=NOW - 30)}
+        calls = self.settle(s, self.marks, on_disk=woken)
+        self.assertEqual(calls, [])
+        self.assertEqual(s["phase"], "checkpoint")
 
     def test_unarmed_stops_and_switches_nothing(self):
         s = self.status(armed=False)
@@ -227,7 +292,7 @@ class Settle(unittest.TestCase):
 
 
 class Signals(unittest.TestCase):
-    status = {"updated_at": NOW, "phase": "wind-down", "cycle": 2, "message": "account a at 91%"}
+    status = {"updated_at": NOW, "phase": "wind-down", "cycle": 2, "episode": 1, "message": "account a at 91%"}
 
     def test_hub_watch_reports_each_phase_once(self):
         event, ack = hw.usage_event(self.status, None, NOW)
@@ -237,6 +302,15 @@ class Signals(unittest.TestCase):
         self.assertIn("phase checkpoint", event)
         self.assertEqual(hw.usage_event(dict(self.status, phase="switching"), ack2, NOW)[0], None)
         self.assertIsNotNone(hw.usage_event(dict(self.status, cycle=3), ack2, NOW)[0])  # next cycle
+        self.assertIsNotNone(hw.usage_event(dict(self.status, episode=2), ack2, NOW)[0])  # a second wind-down
+
+    def test_hub_watch_reports_the_end_of_a_wind_down_once(self):
+        _, ack = hw.usage_event(self.status, None, NOW)
+        event, ack = hw.usage_event(dict(self.status, phase="ok"), ack, NOW)
+        self.assertIn("phase ok again", event)
+        self.assertEqual(hw.usage_event(dict(self.status, phase="ok"), ack, NOW)[0], None)
+        self.assertEqual(hw.usage_event(dict(self.status, phase="ok"), None, NOW)[0], None)  # never wound down
+        self.assertEqual(hw.usage_event(dict(self.status, phase="ok", cycle=3), "2.1:checkpoint", NOW)[0], None)
 
     def test_hub_watch_ignores_ok_and_a_stale_status(self):
         self.assertEqual(hw.usage_event(dict(self.status, phase="ok"), None, NOW)[0], None)
@@ -244,8 +318,8 @@ class Signals(unittest.TestCase):
         self.assertEqual(hw.usage_event(None, None, NOW)[0], None)
 
     def test_session_hears_each_phase_once(self):
-        with tempfile.TemporaryDirectory() as d:
-            uh.USAGE_DIR = d
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(uh, "USAGE_DIR", d):
+            self.assertIsNone(uh.phase_notice("s1", dict(self.status, phase="ok")))  # not told to wind down
             first = uh.phase_notice("s1", self.status)
             self.assertIn("Wind down", first)
             self.assertIsNone(uh.phase_notice("s1", self.status))
@@ -254,6 +328,8 @@ class Signals(unittest.TestCase):
             self.assertIn("usage-watch.py mark --role lane", text)
             self.assertIsNone(uh.phase_notice("s1", dict(self.status, phase="switching")))
             self.assertIsNone(uh.phase_notice("s3", dict(self.status, phase="ok")))
+            self.assertIn("carry on", uh.phase_notice("s2", dict(self.status, phase="ok")))
+            self.assertIsNotNone(uh.phase_notice("s1", dict(self.status, episode=2)))
 
 
 if __name__ == "__main__":

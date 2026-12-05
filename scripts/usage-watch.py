@@ -60,6 +60,7 @@ WINDOWS = ("five_hour", "seven_day")
 LABEL = {"five_hour": "5-hour", "seven_day": "weekly"}
 FRESH = 30 * 60        # a status-line record older than this is not a current reading
 MARK_GRACE = 60        # seconds after marking before a session counts as stopped at a safe point
+BLOCKED_NOTICE = 20 * 60  # notify once when the switch has waited this long on unmarked or busy sessions
 RANK = {"ok": 0, "wind-down": 1, "checkpoint": 2, "switching": 3, "exhausted": 3}
 
 
@@ -110,13 +111,22 @@ def next_phase(prev, used, wind, ckpt):
     return phase_for(used, wind, ckpt)
 
 
-def reading(records, since, now):
+def release_held(prev, armed, hand_switch, used, wind):
+    """Whether a held phase (checkpoint and later) ends outside the armed switch: on a switch by
+    hand, or, unarmed, once the account in use is back under the wind-down mark (a reset)."""
+    if prev not in ("checkpoint", "switching", "exhausted"):
+        return False
+    return hand_switch or (not armed and used is not None and used < wind)
+
+
+def reading(records, since, now, exclude=()):
     """Merge status-line records into {window: {used, resets_at}, recorded_at}: the newest value
-    per window from records written after `since` and within FRESH. None when there is none."""
+    per window from records written after `since` and within FRESH, leaving out the sessions in
+    `exclude` (sessions that ran on the previous login). None when there is none."""
     out, newest = {}, None
     for rec in sorted(records, key=lambda r: r.get("recorded_at", 0)):
         at = rec.get("recorded_at", 0)
-        if at < since or now - at > FRESH:
+        if at < since or now - at > FRESH or rec.get("_sid") in exclude:
             continue
         for key in WINDOWS:
             w = (rec.get("rate_limits") or {}).get(key) or {}
@@ -168,16 +178,31 @@ def earliest_reset(usage, now, wind):
     return max(times) if times else None
 
 
+def idle_why(m, now, grace=MARK_GRACE):
+    """None when a marked session is idle: it ended a turn (Stop hook, `stopped_at`) after it
+    marked itself and after its last tool call (PreToolUse hook, `busy_at`), and neither that nor
+    its transcript has moved for `grace` seconds. Otherwise the reason it is not."""
+    stopped = m.get("stopped_at")
+    if not stopped or stopped < max(m.get("marked_at", 0), m.get("busy_at", 0)):
+        return "has not ended its turn since it marked itself or since its last tool call"
+    last = max(stopped, m.get("busy_at", 0), m.get("transcript_mtime", 0))
+    if now - last < grace:
+        return "active under %ds ago" % grace
+    return None
+
+
 def switch_ready(live, marks, cycle, now, grace=MARK_GRACE):
-    """Every live Claude process must have marked itself in this cycle at least `grace` seconds
-    ago. Returns (ready, blockers): blockers are the live processes that have not."""
+    """Every live Claude process must have marked itself in this cycle and be idle (idle_why).
+    Returns (ready, blockers): blockers are the live processes that are not."""
     blockers = []
     for proc in live:
         m = marks.get(proc["pid"])
         if not m or m.get("cycle") != cycle:
             blockers.append(dict(proc, why="not marked"))
-        elif now - m.get("marked_at", now) < grace:
-            blockers.append(dict(proc, why="marked under %ds ago" % grace))
+            continue
+        why = idle_why(m, now, grace)
+        if why:
+            blockers.append(dict(proc, why=why))
     return not blockers, blockers
 
 
@@ -284,6 +309,7 @@ def usage_records():
     for path in glob.glob(os.path.join(USAGE_DIR, "*.json")):
         r = read_json(path)
         if isinstance(r, dict):
+            r["_sid"] = os.path.basename(path)[:-5]
             out.append(r)
     return out
 
@@ -345,12 +371,38 @@ def load_marks():
         m = read_json(path)
         if isinstance(m, dict) and isinstance(m.get("pid"), int):
             m["_path"] = path
+            try:
+                m["transcript_mtime"] = os.path.getmtime(m["transcript"]) if m.get("transcript") else 0
+            except OSError:
+                m["transcript_mtime"] = 0
             marks[m["pid"]] = m
     return marks
 
 
 def tmux_has(name):
     return subprocess.run(["tmux", "has-session", "-t", "=" + name], capture_output=True).returncode == 0
+
+
+def pane_pid(pane):
+    out = subprocess.run(["tmux", "display-message", "-p", "-t", pane, "#{pane_pid}"], capture_output=True, text=True)
+    try:
+        return int(out.stdout.strip())
+    except ValueError:
+        return None
+
+
+def proc_tmux(pid):
+    """(pane id, session name) of a process started inside tmux, from its environment."""
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            env = dict(e.split(b"=", 1) for e in f.read().split(b"\0") if b"=" in e)
+    except OSError:
+        return None, None
+    pane = env.get(b"TMUX_PANE", b"").decode() or None
+    if not pane:
+        return None, None
+    out = subprocess.run(["tmux", "display-message", "-p", "-t", pane, "#S"], capture_output=True, text=True)
+    return pane, out.stdout.strip() or None
 
 
 def alive(pid):
@@ -367,13 +419,13 @@ def alive(pid):
 
 def stop_session(proc, mark, dry):
     """Ask a checkpointed, idle session to exit: /exit in its tmux pane, else SIGTERM."""
-    pid, tmux = proc["pid"], (mark or {}).get("tmux")
+    pid, pane = proc["pid"], (mark or {}).get("tmux_pane")
     if dry:
-        how = "type /exit in tmux session %s" % tmux if tmux else "send SIGTERM"
+        how = "type /exit in tmux pane %s (%s)" % (pane, (mark or {}).get("tmux")) if pane else "send SIGTERM"
         print("  would stop pid %d (%s, %s): %s" % (pid, (mark or {}).get("role", "?"), proc.get("cwd"), how))
         return True
-    if tmux and tmux_has(tmux):
-        subprocess.run(["tmux", "send-keys", "-t", "=" + tmux, "/exit", "Enter"], capture_output=True)
+    if pane and pane_pid(pane) == pid:
+        subprocess.run(["tmux", "send-keys", "-t", pane, "/exit", "Enter"], capture_output=True)
         if wait_gone(pid, 60):
             return True
     try:
@@ -472,17 +524,33 @@ def observe(status, now, records, accounts, email, live, marks, armed):
     """Fold a new reading and the box's sessions into the status. No side effects."""
     wind, ckpt = limits()
     account = account_for_email(email, accounts)
+    hand_switch = bool(status.get("account")) and account != status.get("account")
     if account != status.get("account"):
-        # A switch by hand: readings before now belong to the old account. On the first run, keep them.
-        status["account_since"] = now if status.get("account") else 0
+        # A switch by hand happened after the last tick: from then on, records belong to the new
+        # account, except from sessions that already reported (they keep the login they started with).
+        status["account_since"] = status.get("updated_at", now) if hand_switch else 0
+        status["old_sessions"] = sorted({r.get("_sid") for r in records
+                                         if r.get("recorded_at", 0) < status["account_since"]}) if hand_switch else []
         status["account"] = account
-    r = reading(records, status.get("account_since", 0), now)
+    r = reading(records, status.get("account_since", 0), now, set(status.get("old_sessions") or ()))
     known = status.setdefault("accounts", {})
     if account and r:
         known[account] = r
     used, key, resets = worst(known.get(account), now)
     status.update(used=used, window=key, resets_at=resets, reading_at=(known.get(account) or {}).get("recorded_at"))
-    status["phase"] = next_phase(status.get("phase", "ok"), used, wind, ckpt)
+    prev = status.get("phase", "ok")
+    if release_held(prev, armed, hand_switch, used, wind):
+        # Sessions that marked themselves before this stay stopped: the watcher restarts hubs only
+        # after its own switch. A new cycle means their marks no longer count.
+        status["cycle"] = status.get("cycle", 1) + 1
+        status["released"] = {"at": now, "from_phase": prev, "why": "switch by hand" if hand_switch else "reset, unarmed"}
+        prev = "ok"
+    status["phase"] = next_phase(prev, used, wind, ckpt)
+    if RANK[status["phase"]] >= 1 and RANK.get(prev, 0) == 0:
+        status["episode"] = status.get("episode", 0) + 1  # a new wind-down within this cycle
+        status["checkpoint_since"] = None
+    if status["phase"] == "checkpoint" and not status.get("checkpoint_since"):
+        status["checkpoint_since"] = now
     status["next_account"], status["next_why"] = pick_account(accounts.keys(), known, account, now, wind)
     status["armed"] = armed
     status["thresholds"] = {"wind_down": wind, "checkpoint": ckpt}
@@ -532,12 +600,19 @@ def settle(status, live, marks, now, dry):
     status["waiting_on"] = [{"pid": b["pid"], "cwd": b["cwd"], "title": b.get("title"), "why": b["why"]} for b in blockers]
     if not ready:
         status["phase"] = "checkpoint" if status["phase"] == "switching" else status["phase"]
+        key = "%s.%s" % (status.get("cycle"), status.get("episode"))
+        since = status.get("checkpoint_since") or now
+        if now - since >= BLOCKED_NOTICE and status.get("blocked_notified") != key:
+            status["blocked_notified"] = key
+            notify("Bosun: the account switch has waited %d min on %d Claude session(s) that have not checkpointed "
+                   "and gone idle: %s" % ((now - since) // 60, len(blockers), "; ".join(
+                       "pid %d %s (%s)" % (b["pid"], b["cwd"], b["why"]) for b in blockers[:6])), dry)
         return
     target = status.get("next_account")
     if not target:
         if status["phase"] != "exhausted":
-            notify("Bosun: every Claude account on the box is near its limit; sessions are checkpointed and "
-                   "stopped. %s" % status.get("next_why", ""), dry)
+            notify("Bosun: every Claude account on the box is near its limit; the checkpointed sessions stay idle "
+                   "and nothing is switched. %s" % status.get("next_why", ""), dry)
         status["phase"] = "exhausted"
         return
     status["phase"] = "switching"
@@ -546,6 +621,17 @@ def settle(status, live, marks, now, dry):
         return
     if dry:
         print("Every live Claude session has marked itself. The armed watcher would now:")
+    if not dry:
+        # Re-read every mark just before stopping any: a session woken since the gate is busy again.
+        fresh = load_marks()
+        for proc in live:
+            m = fresh.get(proc["pid"])
+            why = "mark gone" if not m else idle_why(m, time.time())
+            if why:
+                status["phase"] = "checkpoint"
+                status["waiting_on"] = [{"pid": proc["pid"], "cwd": proc["cwd"], "why": why}]
+                log("stop postponed: pid %d %s" % (proc["pid"], why))
+                return
     for proc in live:
         if not stop_session(proc, marks.get(proc["pid"]), dry):
             notify("Bosun: pid %d (%s) did not exit; switch postponed." % (proc["pid"], proc["cwd"]), dry)
@@ -607,16 +693,13 @@ def cmd_mark(a):
     argv = proc_argv(pid)
     cwd = proc_cwd(pid) or os.getcwd()
     status = read_json(STATUS) or default_status()
-    tmux = None
-    if os.environ.get("TMUX"):
-        out = subprocess.run(["tmux", "display-message", "-p", "#S"], capture_output=True, text=True)
-        tmux = out.stdout.strip() or None
+    pane, tmux = proc_tmux(pid)
     project = os.path.abspath(os.path.expanduser(a.project or cwd))
     title = a.title or arg_value(argv, "--remote-control") or (
         "%s hub (dev box)" % os.path.basename(project) if a.role == "hub" else "Lane: %s" % os.path.basename(cwd))
     mark = {
         "pid": pid, "role": a.role, "cycle": status.get("cycle", 1), "marked_at": time.time(),
-        "project": project, "cwd": cwd, "title": title, "tmux": tmux,
+        "project": project, "cwd": cwd, "title": title, "tmux": tmux, "tmux_pane": pane,
         "permission_mode": a.permission_mode or arg_value(argv, "--permission-mode") or "auto",
         "hub_project": os.path.abspath(os.path.expanduser(a.hub_project)) if a.hub_project else None,
         "brief": os.path.abspath(os.path.expanduser(a.brief)) if a.brief else None,
@@ -650,6 +733,7 @@ def cmd_restart_lanes(a):
         if not a.dry_run:
             m["restarted"] = {"at": time.time(), "tmux": name}
             path = m.pop("_path")
+            m.pop("transcript_mtime", None)
             write_json(path, m)
             print("started %s in tmux session %s (%s)" % (m["title"], name, m["cwd"]))
     return 0
@@ -665,10 +749,12 @@ def guess_marks(live, cycle, now):
                                            else "other")
         if role == "hub":
             hubs.add(cwd)
-        marks[p["pid"]] = {"pid": p["pid"], "role": role, "cycle": cycle, "marked_at": now - 2 * MARK_GRACE,
+        pane, tmux = proc_tmux(p["pid"])
+        marks[p["pid"]] = {"pid": p["pid"], "role": role, "cycle": cycle, "marked_at": now - 3 * MARK_GRACE,
+                           "stopped_at": now - 2 * MARK_GRACE, "tmux_pane": pane, "tmux": tmux,
                            "project": hub_project or cwd, "cwd": cwd, "hub_project": hub_project,
                            "title": p.get("title") or ("%s hub (dev box)" % os.path.basename(cwd) if role == "hub" else cwd),
-                           "permission_mode": "auto", "tmux": None}
+                           "permission_mode": "auto"}
     return marks
 
 
@@ -691,9 +777,11 @@ def cmd_dry_run(_a):
         used_now[status["account"]] = {"seven_day": {"used": ckpt, "resets_at": status.get("resets_at") or now + 86400}}
     nxt, why = pick_account(accounts.keys(), used_now, status.get("account"), now, wind)
     sim = dict(status, phase="wind-down", used=max(wind, status.get("used") or 0), next_account=nxt, next_why=why)
-    print("\n2. At %d%%: phase wind-down. A hub's watcher wakes it with:\n   usage: %s" % (wind, phase_event_text(sim)))
+    print("\n2. At %d%%: phase wind-down. A hub's watcher wakes it with:\n   %s\n   and each session is told once: %s"
+          % (wind, hub_line(sim), PHASE_DO["wind-down"]))
     sim = dict(sim, phase="checkpoint", used=max(ckpt, status.get("used") or 0))
-    print("\n3. At %d%%: phase checkpoint. hub-watch wakes the hub with:\n   usage: %s" % (ckpt, phase_event_text(sim)))
+    print("\n3. At %d%%: phase checkpoint. hub-watch wakes the hub with:\n   %s\n   and each session is told once: %s"
+          % (ckpt, hub_line(sim), PHASE_DO["checkpoint"]))
     ready, blockers = switch_ready(live, real_marks, status["cycle"], now)
     print("   Live Claude sessions: %d. Not yet marked (the switch waits for these):" % len(live))
     for b in blockers:
@@ -713,14 +801,14 @@ def cmd_dry_run(_a):
     return 0
 
 
-def phase_event_text(status):
-    phase = status.get("phase")
-    what = {"wind-down": "wind down: start no new slice, lane or long job; finish the step you are on",
-            "checkpoint": "checkpoint now: lanes commit, push, checkpoint and mark; then the hub writes its hand-off, "
-                          "marks itself and ends its turn",
-            "switching": "switching accounts once every session has marked itself",
-            "exhausted": "every stored account is near its limit; sessions stay stopped until a reset"}.get(phase, phase)
-    return "%s. %s (core rules, \"Usage limits\")." % (describe_phase(status), what)
+PHASE_DO = {"wind-down": "start no new slice, lane or long job; finish the step you are on",
+            "checkpoint": "lanes commit, push, checkpoint and mark; the hub writes its hand-off, marks itself and "
+                          "ends its turn"}
+
+
+def hub_line(status):
+    """The line hub-watch.py prints for this status (its usage_event)."""
+    return "usage: phase %s; %s. Follow the core rules, \"Usage limits\"." % (status.get("phase"), describe_phase(status))
 
 
 def cmd_install(_a):
@@ -728,6 +816,8 @@ def cmd_install(_a):
     os.makedirs(unit_dir, exist_ok=True)
     with open(os.path.join(unit_dir, "bosun-usage-watch.service"), "w") as f:
         f.write("[Unit]\nDescription=Bosun usage watcher (one tick)\n\n[Service]\nType=oneshot\n"
+                # Hubs it restarts may start a tmux server inside this unit: let them outlive the tick.
+                "KillMode=process\n"
                 "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
                 "EnvironmentFile=-%h/.claude/bosun/usage-watch.env\n"
                 "ExecStart=/usr/bin/env python3 %h/.claude/bosun/bin/usage-watch.py tick\n")

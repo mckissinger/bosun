@@ -12,7 +12,8 @@ time any of these happens after it starts:
     branches; each is confirmed by a second look before it is reported;
   - a watched lane's transcript goes quiet for --stale-minutes;
   - with --hub, the box's usage phase (usage-watch.py's status file) reaches
-    wind-down or later, once per phase and switch cycle for each repo.
+    wind-down or later, or comes back to ok after a wind-down; once per phase
+    and episode for each repo.
 
 A draft PR is never stuck. Once a draft is marked ready, its session arms auto-merge only when the
 ready run finishes green, so for --ready-grace minutes after that it is not
@@ -50,13 +51,21 @@ USAGE_STALE = 15 * 60  # an older status means the usage watcher is not running
 
 
 def usage_event(status, ack, now):
-    """(event line or None, ack key). A phase of wind-down or later wakes a hub once per cycle and phase."""
+    """(event line or None, ack key). A phase of wind-down or later wakes a hub once per phase in each
+    episode (a cycle is one account; an episode, one climb past the wind-down mark), and a return to ok
+    after a wind-down in the same episode wakes it once more."""
     if not isinstance(status, dict) or now - status.get("updated_at", 0) > USAGE_STALE:
         return None, ack
     phase = status.get("phase")
+    episode = "%s.%s" % (status.get("cycle"), status.get("episode", 0))
+    if phase == "ok":
+        if ack and ack.startswith(episode + ":") and ack != episode + ":ok":
+            return ("usage: phase ok again; %s. Wind-down is over: carry on and tell lanes you told to wind down."
+                    % status.get("message", "")), episode + ":ok"
+        return None, ack
     if phase not in ("wind-down", "checkpoint", "switching", "exhausted"):
         return None, ack
-    key = "%s:%s" % (status.get("cycle"), "checkpoint" if phase == "switching" else phase)
+    key = "%s:%s" % (episode, "wind-down" if phase == "wind-down" else "checkpoint")
     if key == ack:
         return None, ack
     return "usage: phase %s; %s. Follow the core rules, \"Usage limits\"." % (phase, status.get("message", "")), key

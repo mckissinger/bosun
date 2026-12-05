@@ -72,7 +72,7 @@ Checkpoints are written to `~/.claude/bosun/checkpoints/<project-slug>.md`.
 
 ### Usage limits
 
-For people who move work to another Claude account when one runs out. Three parts:
+For people who move work to another Claude account when one runs out. Four parts, the last optional:
 
 1. **Record a stop.** When a session stops on a rate limit (the `StopFailure` hook, matcher `rate_limit`), Bosun writes `~/.claude/bosun/handoffs/<project-slug>/<session-id>.json`: the session id, transcript path, branch and last commit. This needs nothing from the model.
 2. **Hand off before the limit.** Claude Code passes subscription usage (`rate_limits.five_hour` and `seven_day`, each `used_percentage` and `resets_at`) only to the status line command. Set Bosun's recorder as the status line in `~/.claude/settings.json`:
@@ -87,8 +87,10 @@ For people who move work to another Claude account when one runs out. Three part
 
    - `wind-down` at `BOSUN_WIND_DOWN` (default 90%) on either window: hubs and lanes start nothing new and finish the step they are on;
    - `checkpoint` at `BOSUN_CHECKPOINT` (default 95%): each lane commits, pushes, writes its checkpoint and marks itself (`usage-watch.py mark`), then each hub writes a hand-off checkpoint, marks itself and ends its turn;
-   - `switching` once every Claude process on the box has marked itself: the watcher stops those idle sessions (`/exit` in their tmux pane, else SIGTERM), runs `claude-account use` for the stored account with the most room (or one with no reading yet), and starts each marked hub fresh in tmux with Remote Control; the hub notifies you and restarts its lanes with `usage-watch.py restart-lanes`;
+   - `switching` once every Claude process on the box has marked itself and has been idle since its last turn ended (Bosun's PreToolUse and Stop hooks record each marked session's tool calls and turn ends, so a session woken after marking holds the switch until it stops again): the watcher re-checks them all, stops those idle sessions (`/exit` in their tmux pane, else SIGTERM), runs `claude-account use` for the stored account with the most room (or one with no reading yet), and starts each marked hub fresh in tmux with Remote Control; the hub notifies you and restarts its lanes with `usage-watch.py restart-lanes`;
    - `exhausted` when no stored account has room: nothing is stopped or switched until the earliest reset.
+
+   A switch by hand, or (unarmed) the account's own reset, ends a held checkpoint and starts a new cycle; sessions that had stopped stay stopped for you to restart. A switch that has waited 20 minutes on sessions that have not marked themselves or gone idle is reported once through `BOSUN_NOTIFY_CMD`. The timer's unit uses `KillMode=process` so the hubs it starts in tmux outlive the tick.
 
    Hubs hear the phase through `hub-watch.py --hub`, and every session once per phase through a PostToolUse hook and the Stop hook. Any Claude process that has not marked itself, your own terminal session included, holds the switch. The watcher stops, switches and restarts only when armed (`usage-watch.py arm`; `disarm` undoes it); unarmed, it publishes phases and reports what it would do. `usage-watch.py dry-run` walks the whole loop against the box as it is and changes nothing, and `tick --dry-run` prints one tick. Set `BOSUN_NOTIFY_CMD` in `~/.claude/bosun/usage-watch.env` to have the watcher run a command with a message on a switch or when every account is full; otherwise those go to `~/.claude/bosun/usage-watch.log`.
 
@@ -245,7 +247,7 @@ There is no controlled performance benchmark establishing cost, speed, or qualit
 
 ## Safety and local data
 
-Bosun delegates through your installed tools and their permissions. The lead can edit project files. Review the rules and hooks before enabling them: SessionStart, plus Stop, StopFailure and PostToolUse for usage limits, which write under `~/.claude/bosun/` (`usage`, `handoffs`, `bin`). The PostToolUse hook does nothing unless the usage watcher's status file exists. The usage watcher, which you install yourself, writes `usage-status.json`, `usage-sessions`, `restart` and `usage-watch.log` there, and once armed stops marked sessions, switches the stored login and starts sessions in tmux.
+Bosun delegates through your installed tools and their permissions. The lead can edit project files. Review the rules and hooks before enabling them: SessionStart, plus Stop, StopFailure, PreToolUse and PostToolUse for usage limits, which write under `~/.claude/bosun/` (`usage`, `handoffs`, `bin`). The PostToolUse and PreToolUse hooks do nothing unless the usage watcher's files exist. The usage watcher, which you install yourself, writes `usage-status.json`, `usage-sessions`, `restart`, `usage-watch.log` and (when you arm it) `usage-watch.armed` there, `hub-watch.py` writes `usage-ack`, and the PreToolUse hook updates only a session's own mark in `usage-sessions`, and once armed stops marked sessions, switches the stored login and starts sessions in tmux.
 
 Specs and checkpoints can contain project information. Review them before sharing or committing them. Do not include credentials or customer records in a public example or issue. Continuous runs can commit, push, open pull requests, and arm auto-merge on them under the documented run policy; start with one slice.
 

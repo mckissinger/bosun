@@ -71,7 +71,6 @@ LABEL = {"five_hour": "5-hour", "seven_day": "weekly"}
 FRESH = 30 * 60        # a status-line record older than this is not a current reading
 MARK_GRACE = 60        # seconds after marking before a session counts as stopped at a safe point
 LEGACY_GRACE = 5 * 60  # a session without the activity hooks must be this quiet to count as idle
-HOOKS_FRESH = 10 * 60  # a session's hooks marker newer than this means it runs the activity hooks
 BLOCKED_NOTICE = 20 * 60  # notify once when the switch has waited this long on unmarked or busy sessions
 RANK = {"ok": 0, "wind-down": 1, "checkpoint": 2, "switching": 3, "exhausted": 3}
 
@@ -199,7 +198,7 @@ def idle_why(m, now, grace=MARK_GRACE):
     its transcript has moved for `grace` seconds. A session without those hooks (Bosun before
     0.57.0, `hooks` false) counts as idle once its mark and its transcript are LEGACY_GRACE old.
     Otherwise the reason it is not."""
-    if m.get("hooks") is False and not m.get("stopped_at"):
+    if m.get("hooks") is False and not m.get("stopped_at") and not m.get("busy_at"):
         if not m.get("transcript"):
             return "has no activity hooks and no transcript was found, so it cannot be seen to be idle"
         quiet = now - max(m.get("marked_at", now), m.get("transcript_mtime", 0))
@@ -571,7 +570,7 @@ def observe(status, now, records, accounts, email, live, marks, armed, request=N
     used, key, resets = worst(known.get(account), now)
     status.update(used=used, window=key, resets_at=resets, reading_at=(known.get(account) or {}).get("recorded_at"))
     prev = status.get("phase", "ok")
-    if hand_switch and request:
+    if hand_switch and request and request.get("from") != account:
         status["request_done"] = True  # switched by hand: the request is met
         status["request"] = request = None
     cancelled = had_request and not request and not hand_switch and prev in ("checkpoint", "switching", "exhausted") \
@@ -737,11 +736,9 @@ def settle(status, live, marks, now, dry):
 
 
 def has_hooks(pid, now):
-    """Whether this session runs Bosun's activity hook: its PreToolUse hook touches <pid>.hooks."""
-    try:
-        return now - os.path.getmtime(os.path.join(MARKS, "%d.hooks" % pid)) <= HOOKS_FRESH
-    except OSError:
-        return False
+    """Whether this session runs Bosun 0.57.0's activity hook: its PreToolUse hook has touched <pid>.hooks
+    (pruned with the marks after 8 days, so a reused pid is unlikely to inherit one)."""
+    return os.path.exists(os.path.join(MARKS, "%d.hooks" % pid))
 
 
 def own_transcript(cwd):
@@ -784,6 +781,7 @@ def cmd_mark(a):
         "hub_project": os.path.abspath(os.path.expanduser(a.hub_project)) if a.hub_project else None,
         "brief": os.path.abspath(os.path.expanduser(a.brief)) if a.brief else None,
         "session_id": a.session_id, "transcript": a.transcript or own_transcript(cwd),
+        "transcript_guessed": not a.transcript,
         "hooks": has_hooks(pid, time.time()),
     }
     if a.role == "lane" and not mark["hub_project"]:
@@ -842,7 +840,7 @@ def cmd_request(a):
           "session is told to checkpoint and mark itself, and once every live Claude session has marked itself and "
           "gone idle it switches and restarts the marked hubs.%s Withdraw with `usage-watch.py cancel-switch`."
           % (" to " + a.to if a.to else " to the stored account with the most room",
-             "" if armed else " The watcher is NOT armed, so it will stop at that point and switch nothing until "
+             " The watcher is armed, so it will switch by itself." if armed else " The watcher is NOT armed, so it will stop at that point and switch nothing until "
              "`usage-watch.py arm`."))
     return 0
 
@@ -865,7 +863,7 @@ def cmd_sessions(a):
     project = os.path.abspath(os.path.expanduser(a.project)) if a.project else None
     rows = []
     for p in live_sessions():
-        if project and not (p["cwd"] or "").startswith(project):
+        if project and (p["cwd"] or "") != project and not (p["cwd"] or "").startswith(project + os.sep):
             continue
         m = marks.get(p["pid"])
         marked = bool(m and m.get("cycle") == cycle)
@@ -963,6 +961,9 @@ def dry_run_request(a, status, now, accounts, live, real_marks):
     if a.to and a.to not in accounts:
         print("no stored account %s" % a.to)
         return 2
+    if a.to and a.to == account_for_email(current_email(), accounts):
+        print("%s is the account in use; request-switch refuses that" % a.to)
+        return 2
     observe(status, now, usage_records(), accounts, current_email(), live, real_marks, True, read_json(REQUEST))
     print("1. Now: %s; phase %s." % (describe_phase(status), status["phase"]))
     req = {"at": now, "to": a.to, "from": status.get("account"), "by": "dry run"}
@@ -1050,6 +1051,8 @@ def main():
     sub.add_parser("disarm")
     sub.add_parser("install")
     a = ap.parse_args()
+    if a.cmd == "dry-run" and a.to and not a.request:
+        ap.error("--to needs --request")
     if a.cmd == "tick" and a.dry_run:
         tick(True)
         return 0

@@ -209,8 +209,8 @@ def touch_mark(field, data, pid=None):
     if not isinstance(mark, dict):
         return
     mark[field] = time.time()
-    if data.get("transcript_path") and not mark.get("transcript"):
-        mark["transcript"] = data["transcript_path"]
+    if data.get("transcript_path") and (not mark.get("transcript") or mark.get("transcript_guessed")):
+        mark["transcript"], mark["transcript_guessed"] = data["transcript_path"], False
     if data.get("session_id") and not mark.get("session_id"):
         mark["session_id"] = data["session_id"]
     write_json(path, mark)

@@ -1,6 +1,6 @@
 # Usage manual switch (2026-12-05)
 
-Status: built 2026-12-05; verify pending
+Status: verified 2026-12-05 (PASS WITH FOLLOW-UPS, fixed); no real request run on the box
 Mode: opus (Opus 5.5 leads and implements).
 
 ## Decisions
@@ -33,7 +33,20 @@ Branch: usage-manual-switch
     - A real tick in the sandbox, unarmed, entered checkpoint (episode 1). After `cancel-switch`, the next tick released into cycle 2 at wind-down (91%).
     - `sessions --project ~/crelaunch` listed its 4 sessions and the message.
   - On the box: `dry-run --request --to ultra1` showed checkpoint, the 16 sessions that would hold the switch, and the switch step. The real `~/.claude/bosun` listing was unchanged.
+- Run 1 (bosun-verifier, claude-opus-5-5, high), 2026-12-05: PASS WITH FOLLOW-UPS; M1–M5 met. Fixed by the lead, with tests where the logic changed:
+  1. A 0.56.0 session (no `.hooks` marker) that was mid-tool-call after marking counted as idle after 5 minutes. The legacy rule now applies only when the mark also has no `busy_at`.
+  2. `sessions` called a quiet 0.57.0 session "no hooks". The marker now counts for as long as it exists (pruned after 8 days).
+  3. `mark` could keep another session's guessed transcript. The guess is flagged, and the hook's exact transcript path replaces it.
+  4. A request made just after a switch by hand was dropped. A request is met by a switch by hand only when it was made on the previous account.
+  5. `request-switch` now says explicitly when the watcher is armed.
+  6. `sessions --project` matched sibling folders by prefix. It now matches the folder and its subfolders.
+  - Nits: `dry-run --request --to <account in use>` now refuses, as `request-switch` does, and `--to` without `--request` is an error.
+  - Not changed: desktop-app sessions have no title in `sessions` (titles come only from `--remote-control`); this was pre-existing.
 
 ## Follow-ups
 
+- usage-manual-switch, 2026-12-05, deferral: list desktop-app sessions with a title in `sessions` (today only `--remote-control` titles show).
+
 ## Log
+
+Log: 2026-12-05, usage-manual-switch, opus (implemented by lead). One verify run, PASS WITH FOLLOW-UPS (kinds: a heuristic overriding recorded state, a stale label, a guessed value never corrected, a dropped request, output wording, path matching), fixed by the lead. bosun-verifier on claude-opus-5-5, high. Route-or-screen done-conditions: 0 of 0.

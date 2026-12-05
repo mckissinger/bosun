@@ -299,6 +299,14 @@ class Request(unittest.TestCase):
         self.assertIsNone(s["request"])
         self.assertEqual(s["phase"], "ok")
 
+    def test_a_request_made_after_a_switch_by_hand_stands(self):
+        s = uw.default_status()
+        self.obs(s, 20, None)
+        s["updated_at"] = NOW - 100
+        self.obs(s, 20, {"at": NOW, "to": "c", "from": "b"}, email="b@x")
+        self.assertEqual((s["phase"], s["next_account"]), ("checkpoint", "c"))
+        self.assertFalse(s.get("request_done"))
+
     def test_completed_switch_clears_the_request(self):
         s = dict(uw.default_status(), phase="checkpoint", account="a", next_account="b", armed=True,
                  request={"at": NOW})
@@ -320,9 +328,12 @@ class LegacyIdle(unittest.TestCase):
         self.assertIn("no transcript", uw.idle_why(dict(m, transcript=None), NOW))
 
     def test_hook_records_win_when_present(self):
-        # A 0.56.0 session has the Stop hook but not the hooks marker: its turn ends still count.
+        # A 0.56.0 session has the Stop and PreToolUse hooks but not the hooks marker: its records count.
         m = {"hooks": False, "marked_at": NOW - 400, "stopped_at": NOW - 10, "busy_at": NOW - 20}
         self.assertIn("active under", uw.idle_why(m, NOW))
+        mid_call = {"hooks": False, "marked_at": NOW - 360, "busy_at": NOW - 330, "transcript": "/t",
+                    "transcript_mtime": NOW - 330}  # in a tool call longer than 5 minutes
+        self.assertIn("has not ended its turn", uw.idle_why(mid_call, NOW))
         self.assertIsNone(uw.idle_why({"marked_at": NOW - 400, "stopped_at": NOW - 300}, NOW))
 
 
